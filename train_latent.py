@@ -139,6 +139,7 @@ kv_prefix_len = 0 # as train_jit.py: class + learned K/V-only prefix tokens
 kv_prefix_class_tokens = False # as train_jit.py: the prefix is a learned table of kv_prefix_len tokens per class (+ null label)
 kv_prefix_start = -1 # -1: block 4 (JiT-B/16's in_context_start, as the pixel runs)
 in_context_len = 0 # JiT's in-context class tokens (prepended at in_context_start), as train_jit.py
+in_context_class_tokens = False # the in-context tokens from a learned per-class table (as train_jit.py)
 prediction = 'v' # 'v': the network outputs the velocity (SiT); 'x': the clean latent (JiT's x-prediction, same v-loss, v = (x_hat - z_t) / (1 - t))
 t_eps = 0.05 # x-prediction: the (1 - t) clamp, as JiT
 dropout = 0.0 # attention + projection dropout in the middle half of the blocks (JiT's placement), the regularized alternative
@@ -268,6 +269,7 @@ print(f"recipe {recipe}: {optimizer_type}, lr {lr:.2e}, betas ({beta1}, {beta2})
 # network: v-prediction (the output is the velocity)
 net = JiT(input_size=H, patch_size=patch_size, in_channels=C, hidden_size=hidden_size, depth=depth, num_heads=num_heads,
           num_classes=num_classes, bottleneck_dim=bottleneck_dim, in_context_len=in_context_len, in_context_start=in_context_start, attn_res=attn_res,
+          in_context_class_tokens=in_context_class_tokens,
           attn_drop=dropout, proj_drop=dropout,
           adaln_single=adaln_single, attn_gate=attn_gate, kv_prefix_len=kv_prefix_len, kv_prefix_start=kv_prefix_start,
           kv_prefix_class_tokens=kv_prefix_class_tokens).to(device)

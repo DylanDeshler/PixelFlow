@@ -186,6 +186,8 @@ attn_gate = 'none' # gated attention (Qiu et al. 2025): SDPA's output times 2 si
                    # head ('head') or per channel ('elem'); starts at exactly 1. Lets a head switch off per token (no need for sinks)
 in_context_cond = True # False: the in-context tokens are register tokens (learned per-token embedding only, no class embedding),
                        # same count and entry block: what in-context tokens buy beyond being more tokens
+in_context_class_tokens = False # the in-context tokens from a learned per-class table (the kv_prefix_class_tokens table, entering
+                                # the residual stream at in_context_start instead of as keys / values): same parameters as the KV table
 kv_prefix_len = 0 # > 0: this many conditioning tokens as extra keys / values only: JiT's in-context tokens frozen at their input value
                   # (class embedding + learned per-token embedding), read by each block from kv_prefix_start through its own
                   # norm / adaLN / key-value projections; never updated (no queries, MLP or residual): the in-context ablation
@@ -501,6 +503,7 @@ model_name, arch = resolve_arch(model, **{k: (None if v < 0 else v) for k, v in 
             tail_query_pos=tail_query_pos if tail_query_pos != 'sincos' else None) if tail_blocks > 0 else {}),
     attn_gate=None if attn_gate == 'none' else attn_gate, kv_prefix_len=kv_prefix_len or None,
     in_context_cond=False if not in_context_cond else None,
+    in_context_class_tokens=True if in_context_class_tokens else None,
     kv_prefix_start=kv_prefix_start if kv_prefix_len and kv_prefix_start >= 0 else None,
     kv_prefix_depth=True if kv_prefix_len and kv_prefix_depth else None,
     kv_prefix_mlp=kv_prefix_mlp if kv_prefix_len and kv_prefix_mlp > 0 else None,

@@ -1207,6 +1207,7 @@ class JiT(nn.Module):
         tail_query_pos='sincos',
         attn_gate='none',
         in_context_cond=True,
+        in_context_class_tokens=False,
         kv_prefix_len=0,
         kv_prefix_start=-1,
         kv_prefix_depth=False,
@@ -1324,6 +1325,13 @@ class JiT(nn.Module):
         if self.in_context_len > 0:
             self.in_context_posemb = nn.Parameter(torch.zeros(1, self.in_context_len, hidden_size), requires_grad=True)
             torch.nn.init.normal_(self.in_context_posemb, std=.02)
+        # in_context_class_tokens: the in-context tokens come from a learned table of in_context_len tokens per class (+ the null
+        # label for CFG), the same table as kv_prefix_class_tokens (the same parameter count at equal length and width), instead of
+        # the class embedding repeated: the control that separates per-class memory from where it enters (residual stream vs K/V)
+        self.in_context_class_tokens = in_context_class_tokens and self.in_context_len > 0
+        if self.in_context_class_tokens:
+            self.in_context_table = nn.Embedding(num_classes + 1, self.in_context_len * hidden_size)
+            nn.init.normal_(self.in_context_table.weight, std=.02)
         # kv_prefix: JiT's in-context tokens frozen at their input value (class embedding + a learned per-token embedding),
         # read by every block from kv_prefix_start (default: in_context_start) as extra keys / values only, through that
         # block's own norm, adaLN modulation, key / value projections and key norm: no queries, no MLP, no residual stream, so
@@ -1691,7 +1699,11 @@ class JiT(nn.Module):
         pool_cache = {}
         for i in range(start, end):
             if self.in_context_len > 0 and i == self.in_context_start:
-                in_context_tokens = y_emb.unsqueeze(1).repeat(1, self.in_context_len, 1)
+                if getattr(self, 'in_context_class_tokens', False): # the class's own row of the token table (y: labels after dropout)
+                    assert y is not None, 'in_context_class_tokens needs the labels'
+                    in_context_tokens = self.in_context_table(y).view(len(y), self.in_context_len, -1).to(y_emb.dtype)
+                else:
+                    in_context_tokens = y_emb.unsqueeze(1).repeat(1, self.in_context_len, 1)
                 if not self.in_context_cond: # register tokens: no class information
                     in_context_tokens = torch.zeros_like(in_context_tokens)
                 in_context_tokens += self.in_context_posemb

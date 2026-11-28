@@ -363,7 +363,37 @@ if [ ! -e "$D/noise.txt" ]; then
     echo ">>> D2 pixel noise scale (in-context, lr 1e-4, final guided FID-10K): 1.0 $f1 vs 0.5 $f05 -> $n"
 fi
 NOISE=$(cat "$D/noise.txt")
-arm_flags() { case $1 in incontext) echo "--in_context_len=32" ;; kvtable) echo "--kv_prefix_len=32 --kv_prefix_class_tokens=True" ;; esac; }
+arm_flags() { case $1 in incontext) echo "--in_context_len=32" ;; kvtable) echo "--kv_prefix_len=32 --kv_prefix_class_tokens=True" ;;
+                        ictable) echo "--in_context_len=32 --in_context_class_tokens=True" ;; esac; }
+
+# ---- 1b. conditioning control (D1b): an in-context class table with the KV-prefix table's parameters --------------------------------
+# The same learned 32-token x 1,001-class table as the KV prefix (identical parameter count), entering as JiT's in-context tokens at
+# block 4 (residual stream) instead of as keys / values only, at the D1 setting, as a predict-and-stop candidate. Compared with the
+# D1 winner at matched training compute: its predicted guided FID at the epoch where it has used the winner's 100-epoch compute vs
+# the winner's measured in-loop guided FID at epoch 100 (in-context tokens cost more per image); it replaces the winner only if
+# > 2% better there (else the cheaper winner stays). The equal-images comparison (its prediction at epoch 100) is reported too.
+if [ "${RUN_IC_TABLE:-1}" = 1 ] && [ ! -e "$D/arm.txt" ]; then
+    short cond_ictable pixel 1 0 $(width_flags 192) --in_context_len=32 --in_context_class_tokens=True --blr=1e-4 --noise_scale=1.0 --aux_lr_mult=1.0
+    need cond_ictable
+    read -r new_arm line <<< "$(python -c "
+import json, sys, predict_fid
+st, w = sys.argv[1], sys.argv[2]
+cfg = lambda i: json.load(open(f'{st}/runs/{i}/config.json'))['resolved']
+fi, fw = cfg('cond_ictable')['fwd_gflops'], cfg('cond_' + w)['fwd_gflops']
+hw = predict_fid.history(f'{st}/runs/cond_' + w, 'val/guided_fid'); hi = predict_fid.history(f'{st}/runs/cond_ictable', 'val/guided_fid')
+fl = predict_fid.floor_of(f'{st}/runs/cond_ictable')
+if not hw:
+    print(w, 'no in-loop guided curve for the D1 winner; control not compared'); sys.exit()
+e_w, g_w = hw[-1] # the winner at its end (epoch 100)
+e_match = e_w * fw / fi # where the in-context table has used the same training compute
+p_match, p_eq = predict_fid.predict(hi, e_match, fl), predict_fid.predict(hi, e_w, fl)
+arm = 'ictable' if p_match is not None and p_match < 0.98 * g_w else w
+print(arm, f'D1 winner ({w}) guided FID-2K {g_w:.2f} at epoch {e_w:.0f}; in-context table predicted {p_match:.2f} at matched compute (epoch {e_match:.0f}), {p_eq:.2f} at equal images (epoch {e_w:.0f}); stopped at epoch {hi[-1][0]:.0f}')
+" "$STUDY" "$(cat "$D/conditioning.txt")")"
+    echo "$new_arm" > "$D/arm.txt"; echo "$line" > "$D/ictable_control.txt"
+    echo ">>> D1b conditioning control: $line -> $new_arm"
+fi
+ARM=$(cat "$D/arm.txt" 2>/dev/null || cat "$D/conditioning.txt")
 COND=$(arm_flags "$ARM")
 echo "=== conditioning: $ARM; pixel noise scale $NOISE"
 
@@ -371,11 +401,13 @@ echo "=== conditioning: $ARM; pixel noise scale $NOISE"
 # start: JiT's AdamW lr at batch 1024 (2e-4; Muon match_rms keeps the AdamW lr). The finished conditioning run is the 1e-4
 # candidate when it has the same setting (same arm, noise, no decay)
 AL=-; [ "$ARM" = kvtable ] && [ "$NOISE" = 1.0 ] && AL=1e-4=cond_kvtable
+[ "$ARM" = ictable ] && [ "$NOISE" = 1.0 ] && AL=1e-4=cond_ictable
+PIXP=$([ "$ARM" = kvtable ] && echo tune_pix_lr || echo "tune_pix_${ARM}_lr") # candidate ids per arm (no clash if the arm changes)
 [ "$ARM" = incontext ] && [ "$NOISE" = 1.0 ] && AL=1e-4=cond_incontext
 [ "$ARM" = incontext ] && [ "$NOISE" = 0.5 ] && AL=1e-4=cond_incontext_n05
 # (conditioning.sh's in-context runs predate the in-loop guided FID: lr_search rebuilds an alias run's guided curve from its kept
 #  checkpoints when the search proposes its value)
-LW1=$(lr_search pixel_lr pixel 1 2e-4 $LR_BUDGET tune_pix_lr $AL $(width_flags 192) $COND --noise_scale=$NOISE) || exit 1
+LW1=$(lr_search pixel_lr pixel 1 2e-4 $LR_BUDGET $PIXP $AL $(width_flags 192) $COND --noise_scale=$NOISE) || exit 1
 PIX_LR=$(lr_of "$LW1")
 PW=$(wd_search pixel_wd pixel 1 $PIX_LR "$LW1" tune_pix_wd $(width_flags 192) $COND --noise_scale=$NOISE) || exit 1
 PIX_S=$(s_of "$PW")
