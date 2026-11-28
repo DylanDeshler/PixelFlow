@@ -96,6 +96,7 @@ step() { # step name command...: skipped if done; output to its log and the scre
     "${guarded[@]}" 2>&1 | tee ${tee_args[@]+"${tee_args[@]}"} "$log"
     local rc=${PIPESTATUS[0]}
     [ $rc -eq 0 ] && touch "$done"
+    echo "$rc" > "runs/queue_logs/$name.rc" # the step's last exit code (read by cand_check)
     echo "=== $(date '+%F %T') end $name (exit $rc)"
 }
 done_ok() { [ -e "runs/queue_logs/$1.done" ]; }
@@ -234,6 +235,17 @@ short() { # id family frac kill(or 0) args...: a tuning candidate
     if [ "$fam" = pixel ]; then step "$id" python train_jit.py $PIX_BASE "$@" $(len_flags $CAND_MAX $frac) $SETTLE $k --out_dir="$(rdir "$id")"
     else step "$id" python train_latent.py $LAT_BASE "$@" $(len_flags $CAND_MAX $frac) $SETTLE $k --out_dir="$(rdir "$id")"; fi
 }
+cand_check() { # id: a tuning candidate's state from its records: finished (settled.json, written by the trainer whenever a candidate
+               # stops: prediction settled, clearly worse than the search's best, or its cap) -> prints why, returns 0; otherwise prints
+               # its last exit code and log, returns 1 (called right after the candidate ran, so not finished = it failed this time)
+    local id=$1 d; d=$(rdir "$1")
+    if [ -e "$d/settled.json" ]; then
+        python -c "import json, sys; s = json.load(open(sys.argv[1])); print(f'>>> candidate {sys.argv[2]}: finished at {s.get(\"epochs\", s.get(\"iter\", 0)):.0f} ({s[\"reason\"]}); predicted {s.get(\"pred_guided\", s.get(\"pred_rfid\"))}')" "$d/settled.json" "$id" >&2
+        return 0
+    fi
+    echo "=== candidate $id has not finished: last exit $(cat "runs/queue_logs/$id.rc" 2>/dev/null || echo 'none (never ran)'); see runs/queue_logs/$id.log" >&2
+    return 1
+}
 kill_at() { # candidate ids...: KILL x the best predicted converged guided FID among those that have finished (0 if none)
     python -c "
 import sys, os, predict_fid
@@ -299,16 +311,14 @@ lr_search() { # name family frac start budget prefix alias(value=id or -) fixed-
     local hs="--study=$STUDY --prefix=$prefix --start=$start --step=2 --budget=$budget --target_epochs=$CAP --max_epochs=$CAND_MAX"
     [ "$al" = - ] || hs="$hs --alias=$al"
     local k v
-    local last=""
-    for k in $(seq 1 $(( budget * 2 ))); do # (a pending candidate is resumed first, so allow repeats; 'done' ends it)
+    while true; do # hp_search proposes a pending candidate (resumed) before a new one, and 'done' at its budget
         v=$(python hp_search.py next $hs) || return 1
         [ "$v" = done ] && break
-        [ "$v" = "$last" ] && { echo "=== $name: candidate $v did not finish (see its log); stopping" >&2; return 1; }
-        last=$v
         if [ "$al" != - ] && python -c "import sys; sys.exit(0 if abs(float('$v') - float('${al%%=*}')) < 1e-12 else 1)"; then
             backfill_guided "${al#*=}" >&2 || return 1 # the alias run (a finished full run at this value) is the candidate; its guided curve if missing
         else
             short "$prefix$v" "$fam" "$frac" "$(kill_at $(python hp_search.py ids $hs))" "$@" --blr=$v >&2
+            cand_check "$prefix$v" || return 1
         fi
     done
     rank "$name" $(python hp_search.py ids $hs)
@@ -316,9 +326,11 @@ lr_search() { # name family frac start budget prefix alias(value=id or -) fixed-
 wd_search() { # name family frac lr baseline-id prefix fixed-args...: weight decay s in {0 (baseline), 1, then 4 or 0.25}; prints the winner id
     local name=$1 fam=$2 frac=$3 lr=$4 base=$5 prefix=$6; shift 6
     short "${prefix}1" "$fam" "$frac" "$(kill_at "$base")" "$@" --blr=$lr --weight_decay=$(wd_of 1 $lr) >&2
+    cand_check "${prefix}1" || return 1
     local w1; w1=$(rank "${name}_1" "$base" "${prefix}1") || return 1
     local s2; s2=$([ "$w1" = "${prefix}1" ] && echo 4 || echo 0.25)
     short "${prefix}$s2" "$fam" "$frac" "$(kill_at "$base" "${prefix}1")" "$@" --blr=$lr --weight_decay=$(wd_of $s2 $lr) >&2
+    cand_check "${prefix}$s2" || return 1
     rank "$name" "$base" "${prefix}1" "${prefix}$s2"
 }
 s_of() { case $1 in *_wd*) echo "${1##*_wd}" ;; *) echo 0 ;; esac; } # winner id -> its decay strength
@@ -377,7 +389,7 @@ arm_flags() { case $1 in incontext) echo "--in_context_len=32" ;; kvtable) echo 
 # > 2% better there (else the cheaper winner stays). The equal-images comparison (its prediction at epoch 100) is reported too.
 if [ "${RUN_IC_TABLE:-1}" = 1 ] && [ ! -e "$D/arm.txt" ]; then
     short cond_ictable pixel 1 0 $(width_flags 192) --in_context_len=32 --in_context_class_tokens=True --blr=1e-4 --noise_scale=1.0 --aux_lr_mult=1.0
-    need cond_ictable
+    cand_check cond_ictable || exit 1
     read -r new_arm line <<< "$(python -c "
 import json, sys, predict_fid
 st, w = sys.argv[1], sys.argv[2]
@@ -420,7 +432,9 @@ echo "=== pixel (W192): lr $PIX_LR, weight decay s $PIX_S (wd $(wd_of $PIX_S $PI
 # ---- 3. pixel S: bottleneck (D5), then the lr's width transfer (D6) -----------------------------------------------------------------
 PS="$COND --noise_scale=$NOISE"
 short tune_pixS_bn128 pixel 1 0 $(width_flags 384) --bottleneck_dim=128 $PS --blr=$PIX_LR --weight_decay=$(wd_of $PIX_S $PIX_LR)
+cand_check tune_pixS_bn128 || exit 1
 short tune_pixS_bn64 pixel 1 "$(kill_at tune_pixS_bn128)" $(width_flags 384) --bottleneck_dim=64 $PS --blr=$PIX_LR --weight_decay=$(wd_of $PIX_S $PIX_LR)
+cand_check tune_pixS_bn64 || exit 1
 BW=$(rank pixel_S_bottleneck tune_pixS_bn64 tune_pixS_bn128) || exit 1
 BN_RULE=$([ "$BW" = tune_pixS_bn64 ] && echo proportional || echo fixed)
 bn_of() { if [ "$BN_RULE" = proportional ]; then echo $(( ($1 + 3) / 6 )); else echo 128; fi; } # width / 6, rounded
@@ -429,6 +443,7 @@ echo "=== pixel bottleneck rule: $BN_RULE (W192 $(bn_of 192), W256 $(bn_of 256),
 NB=$(python -c "import json; r = json.load(open('$D/pixel_lr.json'))['rows']; print(r[1]['id'])") # the W192 search's runner-up lr
 NLR=$(lr_of "$NB")
 short tune_pixS_lr$NLR pixel 1 "$(kill_at "$BW")" $(gen_width pixel 384) $PS --blr=$NLR --weight_decay=$(wd_of $PIX_S $NLR)
+cand_check tune_pixS_lr$NLR || exit 1
 SW=$(rank pixel_S_lr "$BW" tune_pixS_lr$NLR) || exit 1
 extend "$SW" pixel 1 pixel_S_lr || exit 1
 S_LR=$(lr_of "$SW")
@@ -457,19 +472,17 @@ tok_full() { cat "$D/tok_full_frac$1.txt"; }
 # until its predicted rFID at T100 settles (25k-75k updates), then a W192 latent probe (a tuning candidate) runs on its last checkpoint
 PROBE="$(width_flags 192) $COND --blr=2e-4"
 TS="--study=$STUDY --prefix=probe_tok_${TOK_SIZE}_frac1_lr --start=1e-4 --step=2 --budget=3 --target_epochs=$CAP --max_epochs=$CAND_MAX"
-last=""
-for k in 1 2 3 4 5 6; do # (a pending candidate is resumed first)
+while true; do # a pending candidate (interrupted tokenizer or probe) is resumed before a new one is proposed
     lr=$(python hp_search.py next $TS) || exit 1
     [ "$lr" = done ] && break
-    [ "$lr" = "$last" ] && { echo "=== tokenizer lr: candidate $lr did not finish (see its logs); stopping"; exit 1; }
-    last=$lr
     tid=$(tok_id 1 $lr)
     step "$tid" python train_dito.py --data_dir=$DATA --size=$TOK_SIZE --lr=$lr --max_updates=75000 --eval_every=12500 \
         --settle_tol=0.02 --settle_target_updates=$TOK_T100 --settle_min_updates=25000 --settle_max_updates=75000 --out_dir="$(rdir "$tid")"
-    need "$tid"
+    cand_check "$tid" || exit 1
     ck=$(ls "$(rdir "$tid")"/ckpt_*.pt | sed 's/.*ckpt_\([0-9]*\)\.pt/\1/' | sort -n | tail -1); ck=$(rdir "$tid")/ckpt_$ck.pt
     latents "$ck"
     short probe_$tid latent 1 "$(kill_at $(python hp_search.py ids $TS))" $PROBE --vae=dito:$ck
+    cand_check probe_$tid || exit 1
 done
 TW=$(rank tok_lr $(python hp_search.py ids $TS)) || exit 1
 TOK_LR=${TW##*_lr}
@@ -604,15 +617,13 @@ for f in 0.5 0.25 0.125; do study_tokenizer $f; done
 for fam in pixel latent; do
     base=$([ $fam = pixel ] && echo "$PIX_LR" || echo "$LAT_LR"); s=$([ $fam = pixel ] && echo "$PIX_S" || echo "$LAT_S")
     NS="--study=$STUDY --prefix=tune_${fam}_frac0.125_lr --start=$base --step=2 --budget=3 --target_epochs=$CAP --max_epochs=$CAND_MAX"
-    last=""
-    for k in 1 2 3 4 5 6; do # (a pending candidate is resumed first)
+    while true; do # a pending candidate is resumed before a new one is proposed
         lr=$(python hp_search.py next $NS) || exit 1
         [ "$lr" = done ] && break
-        [ "$lr" = "$last" ] && { echo "=== N/8 $fam lr: candidate $lr did not finish (see its logs); stopping"; exit 1; }
-        last=$lr
         kl=$(kill_at $(python hp_search.py ids $NS))
         if [ $fam = pixel ]; then short tune_${fam}_frac0.125_lr$lr pixel 0.125 "$kl" $(gen_width pixel 192) $PS --blr=$lr --weight_decay=$(wd_of $s $lr)
         else short tune_${fam}_frac0.125_lr$lr latent 0.125 "$kl" $(width_flags 192) $COND --blr=$lr --weight_decay=$(wd_of $s $lr) --vae=dito:$(tok_full 0.125); fi
+        cand_check tune_${fam}_frac0.125_lr$lr || exit 1
     done
     w=$(rank ${fam}_lr_frac0.125 $(python hp_search.py ids $NS)) || exit 1
     extend "$w" $fam 0.125 ${fam}_lr_frac0.125 || exit 1
