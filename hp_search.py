@@ -7,7 +7,7 @@ Candidates are scored by their predicted converged guided FID (predict_fid on th
 candidates' length), once the candidate has stopped (settled.json). Candidate ids are {prefix}{value:g}; --alias value=id points a value at an existing run (e.g. the
 conditioning run is the 1e-4 candidate). Deterministic given the results, so a restarted queue proposes the same sequence.
 
-  next  print the next value to run, 'wait' if a proposed candidate has no results yet, or 'done'
+  next  print the value to run: a proposed candidate without results yet (to resume it), else the next one; or 'done'
   ids   print the candidate ids tried so far (for tune_rank.py)
 
 $ python hp_search.py next --study=runs/study --prefix=tune_pix_lr --start=1e-4 --step=2 --budget=4 --alias=1e-4=cond_kvtable
@@ -59,8 +59,9 @@ if a.action == 'ids':
     print(' '.join(cid(v) for v in seq))
     raise SystemExit
 res = {v: score(v) for v in seq}
-if any(s is None for s in res.values()):
-    print('wait')
+pending = [v for v in seq if res[v] is None]
+if pending: # a proposed candidate has no result yet (interrupted, or never started): run / resume it before proposing more
+    print(f'{pending[0]:g}')
     raise SystemExit
 if len(seq) >= a.budget:
     print('done')

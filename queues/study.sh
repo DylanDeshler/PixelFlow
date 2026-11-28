@@ -299,9 +299,12 @@ lr_search() { # name family frac start budget prefix alias(value=id or -) fixed-
     local hs="--study=$STUDY --prefix=$prefix --start=$start --step=2 --budget=$budget --target_epochs=$CAP --max_epochs=$CAND_MAX"
     [ "$al" = - ] || hs="$hs --alias=$al"
     local k v
-    for k in $(seq 1 $budget); do
+    local last=""
+    for k in $(seq 1 $(( budget * 2 ))); do # (a pending candidate is resumed first, so allow repeats; 'done' ends it)
         v=$(python hp_search.py next $hs) || return 1
-        case $v in done) break ;; wait) echo "=== $name: a candidate has not finished; stopping" >&2; return 1 ;; esac
+        [ "$v" = done ] && break
+        [ "$v" = "$last" ] && { echo "=== $name: candidate $v did not finish (see its log); stopping" >&2; return 1; }
+        last=$v
         if [ "$al" != - ] && python -c "import sys; sys.exit(0 if abs(float('$v') - float('${al%%=*}')) < 1e-12 else 1)"; then
             backfill_guided "${al#*=}" >&2 || return 1 # the alias run (a finished full run at this value) is the candidate; its guided curve if missing
         else
@@ -454,9 +457,12 @@ tok_full() { cat "$D/tok_full_frac$1.txt"; }
 # until its predicted rFID at T100 settles (25k-75k updates), then a W192 latent probe (a tuning candidate) runs on its last checkpoint
 PROBE="$(width_flags 192) $COND --blr=2e-4"
 TS="--study=$STUDY --prefix=probe_tok_${TOK_SIZE}_frac1_lr --start=1e-4 --step=2 --budget=3 --target_epochs=$CAP --max_epochs=$CAND_MAX"
-for k in 1 2 3; do
+last=""
+for k in 1 2 3 4 5 6; do # (a pending candidate is resumed first)
     lr=$(python hp_search.py next $TS) || exit 1
-    case $lr in done) break ;; wait) echo "=== tokenizer lr: a probe has not finished; stopping"; exit 1 ;; esac
+    [ "$lr" = done ] && break
+    [ "$lr" = "$last" ] && { echo "=== tokenizer lr: candidate $lr did not finish (see its logs); stopping"; exit 1; }
+    last=$lr
     tid=$(tok_id 1 $lr)
     step "$tid" python train_dito.py --data_dir=$DATA --size=$TOK_SIZE --lr=$lr --max_updates=75000 --eval_every=12500 \
         --settle_tol=0.02 --settle_target_updates=$TOK_T100 --settle_min_updates=25000 --settle_max_updates=75000 --out_dir="$(rdir "$tid")"
@@ -598,9 +604,12 @@ for f in 0.5 0.25 0.125; do study_tokenizer $f; done
 for fam in pixel latent; do
     base=$([ $fam = pixel ] && echo "$PIX_LR" || echo "$LAT_LR"); s=$([ $fam = pixel ] && echo "$PIX_S" || echo "$LAT_S")
     NS="--study=$STUDY --prefix=tune_${fam}_frac0.125_lr --start=$base --step=2 --budget=3 --target_epochs=$CAP --max_epochs=$CAND_MAX"
-    for k in 1 2 3; do
+    last=""
+    for k in 1 2 3 4 5 6; do # (a pending candidate is resumed first)
         lr=$(python hp_search.py next $NS) || exit 1
-        case $lr in done) break ;; wait) echo "=== N/8 $fam lr: a candidate has not finished; stopping"; exit 1 ;; esac
+        [ "$lr" = done ] && break
+        [ "$lr" = "$last" ] && { echo "=== N/8 $fam lr: candidate $lr did not finish (see its logs); stopping"; exit 1; }
+        last=$lr
         kl=$(kill_at $(python hp_search.py ids $NS))
         if [ $fam = pixel ]; then short tune_${fam}_frac0.125_lr$lr pixel 0.125 "$kl" $(gen_width pixel 192) $PS --blr=$lr --weight_decay=$(wd_of $s $lr)
         else short tune_${fam}_frac0.125_lr$lr latent 0.125 "$kl" $(width_flags 192) $COND --blr=$lr --weight_decay=$(wd_of $s $lr) --vae=dito:$(tok_full 0.125); fi
