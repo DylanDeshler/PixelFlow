@@ -266,6 +266,13 @@ epochs = 200
 warmup_epochs = 5
 warmup_updates = -1 # >= 0: linear warm-up over this many updates instead of warmup_epochs
 blr = 2e-4 # base lr per 1024 images
+# muP-style width transfer on top of match_rms Muon (its updates have AdamW-like magnitudes, so muP's Adam rules apply): with
+# mup_base_width > 0, every matrix whose fan-in grows with width (the Muon block matrices, the readout and its modulation, the
+# second time-embedding layer; the bottleneck's second projection by the bottleneck's own ratio) trains at lr x base / width,
+# its weight decay x width / base (lr x wd, the averaging timescale, unchanged); embeddings, the class / in-context tables, the
+# pixel input projection, biases and gains keep theirs. At width = base every multiplier is 1 (runs tuned there are unchanged)
+mup_base_width = 0 # 0 = off
+mup_base_bottleneck = 0 # the base width's bottleneck (0 = this run's: no bottleneck rescaling)
 aux_lr_mult = 1.0 # with Muon: the AdamW groups' lr (embeddings incl. the class-prefix table, patch embedding, readout, norms, biases) = lr x this
 lr_schedule = 'constant' # 'constant' or 'cosine'
 min_lr = 0.0
@@ -820,8 +827,28 @@ for name, p in trainable:
         (no_decay if p.ndim == 1 or name.endswith('.bias') or 'scale_shift_table' in name else decay).append(p)
 # every group stores its peak lr; the schedule scales all of them by the same factor
 aux_lr = lr * (aux_lr_mult if optimizer_type == 'muon' else 1.0)
+width_ = denoiser.net.hidden_size
+mup_m = (mup_base_width / width_) if mup_base_width > 0 else 1.0 # the hidden-layer multiplier
+bn_ = arch.get('bottleneck_dim') or 0
+mup_bn = (mup_base_bottleneck / bn_) if (mup_base_width > 0 and mup_base_bottleneck and bn_) else 1.0
+_names = {id(p): n for n, p in trainable}
+def _mup_mult(p):
+    # muP's Adam rule: a matrix whose fan-in grows with width gets lr x base / width; tables, input projections and vectors keep theirs
+    n = _names.get(id(p), '')
+    if p.ndim < 2 or any(k in n for k in ('embedding_table', 'kv_prefix_table', 'in_context_table', 'posemb', 'x_embedder.proj1', 't_embedder.mlp.0')): # (fixed fan-in inputs)
+        return 1.0
+    fan_in = p.shape[1] * (p[0, 0].numel() if p.ndim > 2 else 1)
+    if fan_in == width_ or fan_in == 4 * width_ or (fan_in % width_ == 0 and fan_in // width_ in (2, 3, 6)):
+        return mup_m
+    if bn_ and fan_in == bn_:
+        return mup_bn
+    return 1.0
+decay_groups = {}
+for p in decay:
+    decay_groups.setdefault(_mup_mult(p), []).append(p)
 adamw = torch.optim.AdamW(
-    [{'params': no_decay, 'weight_decay': 0.0, 'peak_lr': aux_lr, 'lr': aux_lr}, {'params': decay, 'weight_decay': weight_decay, 'peak_lr': aux_lr, 'lr': aux_lr}]
+    [{'params': no_decay, 'weight_decay': 0.0, 'peak_lr': aux_lr, 'lr': aux_lr}]
+    + [{'params': ps, 'weight_decay': weight_decay / m, 'peak_lr': aux_lr * m, 'lr': aux_lr * m} for m, ps in sorted(decay_groups.items())]
     + ([{'params': weighter_params, 'weight_decay': 0.0, 'peak_lr': lr * loss_weight_lr_mult, 'lr': lr * loss_weight_lr_mult}] if weighter_params else []),
     lr=lr, betas=(beta1, beta2), fused=device_type == 'cuda',
 )
@@ -829,8 +856,13 @@ if optimizer_type == 'muon':
     assert muon_adjust_lr in ('match_rms_adamw', 'original'), f"muon_adjust_lr must be 'match_rms_adamw' or 'original', got {muon_adjust_lr}"
     # Moonshot's scaling reuses the AdamW lr and weight decay; the original recipe has its own
     peak_muon_lr, muon_wd = (lr, weight_decay) if muon_adjust_lr == 'match_rms_adamw' else (muon_lr, muon_weight_decay)
-    muon = Muon([{'params': ps, 'split': k, 'peak_lr': peak_muon_lr} for k, ps in sorted(muon_params.items())],
+    muon = Muon([{'params': ps, 'split': k, 'peak_lr': peak_muon_lr * mup_m, 'lr': peak_muon_lr * mup_m, 'weight_decay': muon_wd / mup_m}
+                 for k, ps in sorted(muon_params.items())],
                 lr=peak_muon_lr, momentum=muon_momentum, weight_decay=muon_wd, ns_steps=muon_ns_steps, adjust_lr=muon_adjust_lr)
+    if mup_m != 1.0 or mup_bn != 1.0:
+        print(f"muP width transfer: base width {mup_base_width}, this width {width_}: hidden matrices lr x {mup_m:.3g}, weight decay x {1 / mup_m:.3g}"
+              + (f"; bottleneck projection lr x {mup_bn:.3g}" if mup_bn != 1.0 else '') + f"; AdamW groups by multiplier: "
+              + ', '.join(f'x{m:.3g}: {sum(p.numel() for p in ps) / 1e6:.2f}M' for m, ps in sorted(decay_groups.items())))
     optimizer = CombinedOptimizer([muon, adamw])
     flat = [p for ps in muon_params.values() for p in ps]
     print(f"optimizer: Muon ({muon_adjust_lr}, lr {peak_muon_lr:.2e}, wd {muon_wd}) on {len(flat)} block matrices "
@@ -1546,6 +1578,7 @@ X, Y = get_batch() # fetch the very first batch
 t0 = time.time()
 data_seconds = 0.0 # per step: host time spent in get_batch (reset every iteration)
 local_iter_num = 0 # number of iterations in the lifetime of this process
+win_seconds, win_iters = 0.0, 0
 while True:
 
     # determine and set the learning rate for this iteration
@@ -1769,6 +1802,7 @@ while True:
     dt = t1 - t0
     t0 = t1
     train_seconds += dt
+    win_seconds += dt; win_iters += 1 # (the logged rate: every iteration since the last log line, eval / save time excluded)
     if iter_num % log_interval == 0:
         # get loss as float. note: this is a CPU-GPU sync point
         # with skip_stop_grad, the logged loss is the with-skip prediction's (comparable to other runs); the trunk's separately
@@ -1776,7 +1810,9 @@ while True:
         loss_trunkf = loss_parts['trunk'].item() if 'trunk' in loss_parts else None
         if not math.isfinite(lossf):
             raise RuntimeError(f"loss is {lossf} at iter {iter_num}, stopping")
-        imgs_per_sec = effective_batch_size / dt
+        imgs_per_sec = effective_batch_size * win_iters / win_seconds # averaged over the iterations since the last log line
+        dt = win_seconds / win_iters
+        win_seconds, win_iters = 0.0, 0
         repa_str = (f", repa {loss_repa.item():.4f}" if encoder is not None else "") + (f", disp {loss_disp.item():.4f}" if disp_captures else "")
         if disp_captures and disp_kind == 'infonce_l2':
             # pinned at the floor log(1/B): every pair looks maximally far apart for tau, so the term gives no gradient, and the

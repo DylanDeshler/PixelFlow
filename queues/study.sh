@@ -7,7 +7,9 @@
 # (generator size, training length, tokenizer investment) is best? Predicted from widths up to S, validated at B.
 #
 # Fixed: 128px center crops + flips; generators batch 1024, 500-update warm-up then constant lr, Muon (match_rms_adamw: the
-# AdamW lr carries over) + AdamW side groups. Pixel generator: JiT /16, clean-image prediction. Latent generator: the same
+# AdamW lr carries over) + AdamW side groups, with muP-style width transfer from base width 192 (--mup_base_width: matrices whose
+# fan-in grows with width train at lr x 192 / width and wd x width / 192; tables, input projections, vectors keep theirs), so the
+# hyperparameters tuned at W192 transfer to W256, S and B (D6 confirms it at S); W192 runs are unaffected (multipliers 1). Pixel generator: JiT /16, clean-image prediction. Latent generator: the same
 # blocks on DiTo f8c4 latents (4 x 16 x 16, patch 2) with the SiT / DiT recipe the DiTo authors use for their latent model
 # (velocity prediction, uniform t, flow matching, AdamW 1e-4 at batch 256 -> its own lr search here at batch 1024). DiTo
 # trained as the paper (dito_model.py) at batch 64, Muon from the paper's AdamW lr. Widths W192 / W256 / S (12 x 192 / 256 /
@@ -30,11 +32,12 @@
 #   D1  conditioning: in-context (conditioning.sh's run, lr 1e-4, noise 1.0) vs one KV-prefix run at the same setting, full
 #       runs; final guided FID at matched training compute (the costlier arm's kept checkpoint), within 2% -> the cheaper arm
 #   D2  pixel noise scale: 0.5 vs 1.0 (conditioning.sh's two finished in-context runs), final guided FID
-#   D3  pixel lr (W192): from 2e-4 (JiT's AdamW lr at batch 1024, kept by Muon match_rms), 4 candidates (1e-4 = the conditioning
+#   D3  pixel lr (W192): from 2e-4 (JiT's AdamW lr at batch 1024, kept by Muon match_rms), $LR_BUDGET candidates (1e-4 = the conditioning
 #       run when it has the same setting)
 #   D4  pixel weight decay (W192): 2 candidates
 #   D5  pixel bottleneck at S: proportional 64 vs fixed 128 (earlier 20-epoch evidence: 77.85 vs 82.69), 2 candidates
-#   D6  pixel lr width transfer at S: D3's runner-up vs D5's winner, 1 candidate (the winner's lr: W256, S, B)
+#   D6  muP transfer check at S: D5's winner (W192's lr, transferred) vs D3's runner-up lr, also transferred, 1 candidate;
+#       if the runner-up wins, transfer is imperfect at that ratio and its lr is used for W256, S and B
 #   D7  tokenizer lr (DiTo-$TOK_SIZE, batch 64 as the paper): from 1e-4 (the paper's), 3 candidates, each trained until its
 #       predicted rFID at T100 settles (25k-75k updates) and judged by a W192 latent probe (a candidate) on it; the winner and
 #       N/2, N/4, N/8 at its lr then train to the study's investments: T_early = T25 (25k updates), T_full = T100 (100k)
@@ -70,8 +73,8 @@ TOK_T100=100000 # the study's tokenizer investments (the plan's T25 / T100): 25k
 TOK_T25=25000
 TOK_TUNE=30000 # tokenizer updates of an lr candidate
 EVAL="--phema_stds=0.02,0.05,0.10 --phema_dtype=bfloat16 --fid_num_images=10000 --guided_eval=True --converge_tol=0.02 --converge_patience=2 --warmup_updates=500"
-PIX_BASE="config/jit_in1k_128.py --optimizer_type=muon --data_dir=$DATA $EVAL --diag=False --trend_plots=False --progress_gif=False" # (the diagnostic suite does not feed the study)
-LAT_BASE="--data_dir=$DATA --recipe=sit --optimizer_type=muon --patch_size=2 $EVAL" # SiT / DiT objective (v, uniform t), Muon
+PIX_BASE="config/jit_in1k_128.py --optimizer_type=muon --data_dir=$DATA $EVAL --diag=False --trend_plots=False --progress_gif=False --mup_base_width=192" # (the diagnostic suite does not feed the study)
+LAT_BASE="--data_dir=$DATA --recipe=sit --optimizer_type=muon --patch_size=2 $EVAL --mup_base_width=192" # SiT / DiT objective (v, uniform t), Muon
 width_flags() { echo "--hidden_size=$1 --num_heads=$(( $1 / 64 ))"; }
 len_flags() { # epochs data-fraction -> run length, eval spacing and minimum length in full-data epochs (subsets: same updates)
     python -c "e, f = float('$1'), float('$2'); print(f'--epochs={int(round(e / f))} --eval_every_epochs={int(round(5 / f))} --converge_min_epochs={int(round(20 / f))}' + ('' if f >= 1 else f' --train_frac={f:g}'))"
@@ -301,7 +304,7 @@ json.dump(d, open(sys.argv[2], 'w')); print(float(c))" "$dir/eval_backfill_$it" 
 }
 scale_lr() { python -c "print(f'{float(\"$1\") * float(\"$2\"):g}')"; } # lr factor
 lr_of() { grep -o -- '--blr=[^ ]*' "$STUDY/args/$1.txt" | tail -1 | cut -d= -f2; }
-LR_BUDGET=4 # candidates per learning-rate search (x2 until bracketed, then log bisection toward the better neighbour)
+LR_BUDGET=6 # candidates per learning-rate search (x2 until bracketed, then log bisection toward the better neighbour)
 T_FULL=$(( CAP * 1251 )) # updates of a full run (every data size: the same number of updates)
 wd_of() { python -c "s, lr = float('$1'), float('$2'); print(f'{s / (lr * $T_FULL):.3g}' if s else '0')"; } # decay strength s, lr -> weight decay
 # weight decay as the averaging timescale tau = 1 / (lr wd) in units of a full run (s = 1 / tau): the quantity that transfers
@@ -431,14 +434,14 @@ echo "=== pixel (W192): lr $PIX_LR, weight decay s $PIX_S (wd $(wd_of $PIX_S $PI
 
 # ---- 3. pixel S: bottleneck (D5), then the lr's width transfer (D6) -----------------------------------------------------------------
 PS="$COND --noise_scale=$NOISE"
-short tune_pixS_bn128 pixel 1 0 $(width_flags 384) --bottleneck_dim=128 $PS --blr=$PIX_LR --weight_decay=$(wd_of $PIX_S $PIX_LR)
+short tune_pixS_bn128 pixel 1 0 $(width_flags 384) --bottleneck_dim=128 --mup_base_bottleneck=128 $PS --blr=$PIX_LR --weight_decay=$(wd_of $PIX_S $PIX_LR)
 cand_check tune_pixS_bn128 || exit 1
-short tune_pixS_bn64 pixel 1 "$(kill_at tune_pixS_bn128)" $(width_flags 384) --bottleneck_dim=64 $PS --blr=$PIX_LR --weight_decay=$(wd_of $PIX_S $PIX_LR)
+short tune_pixS_bn64 pixel 1 "$(kill_at tune_pixS_bn128)" $(width_flags 384) --bottleneck_dim=64 --mup_base_bottleneck=32 $PS --blr=$PIX_LR --weight_decay=$(wd_of $PIX_S $PIX_LR)
 cand_check tune_pixS_bn64 || exit 1
 BW=$(rank pixel_S_bottleneck tune_pixS_bn64 tune_pixS_bn128) || exit 1
 BN_RULE=$([ "$BW" = tune_pixS_bn64 ] && echo proportional || echo fixed)
 bn_of() { if [ "$BN_RULE" = proportional ]; then echo $(( ($1 + 3) / 6 )); else echo 128; fi; } # width / 6, rounded
-gen_width() { if [ "$1" = pixel ]; then echo "$(width_flags $2) --bottleneck_dim=$(bn_of $2)"; else width_flags $2; fi; }
+gen_width() { if [ "$1" = pixel ]; then echo "$(width_flags $2) --bottleneck_dim=$(bn_of $2) --mup_base_bottleneck=$(bn_of 192)"; else width_flags $2; fi; }
 echo "=== pixel bottleneck rule: $BN_RULE (W192 $(bn_of 192), W256 $(bn_of 256), S $(bn_of 384), B $(bn_of 768))"
 NB=$(python -c "import json; r = json.load(open('$D/pixel_lr.json'))['rows']; print(r[1]['id'])") # the W192 search's runner-up lr
 NLR=$(lr_of "$NB")
@@ -447,7 +450,7 @@ cand_check tune_pixS_lr$NLR || exit 1
 SW=$(rank pixel_S_lr "$BW" tune_pixS_lr$NLR) || exit 1
 extend "$SW" pixel 1 pixel_S_lr || exit 1
 S_LR=$(lr_of "$SW")
-echo "=== pixel lr at S: $S_LR (W192: $PIX_LR); used for W256, S and B"
+echo "=== pixel lr at S (muP-transferred from W192): $S_LR (W192: $PIX_LR; $([ "$S_LR" = "$PIX_LR" ] && echo "transfer holds" || echo "transfer off by $S_LR / $PIX_LR")); used for W256, S and B"
 
 # ---- 4. tokenizer lr (D7) and the full-data tokenizer ---------------------------------------------------------------------------
 tok_id() { echo "tok_${TOK_SIZE}_frac$1_lr$2"; } # data fraction, lr
