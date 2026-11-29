@@ -262,7 +262,9 @@ print(best * $KILL if best else 0)" "$STUDY" "$@"
 }
 rank() { # name id...: the candidate with the best predicted converged guided FID (tune_rank.py); prints its id
     local name=$1; shift
-    [ -e "$D/$name.txt" ] || python tune_rank.py --study=$STUDY --name=$name --target_epochs=$CAP --max_epochs=$CAND_MAX "$@" >&2 || return 1
+    # a recorded decision is reused only if it ranked exactly these candidates (a search that grew re-ranks)
+    [ -e "$D/$name.txt" ] && python -c "import json, sys; sys.exit(0 if sorted(r['id'] for r in json.load(open('$D/$name.json'))['rows']) == sorted(sys.argv[1:]) else 1)" "$@" \
+        || python tune_rank.py --study=$STUDY --name=$name --target_epochs=$CAP --max_epochs=$CAND_MAX "$@" >&2 || return 1
     cut -d' ' -f1 "$D/$name.txt"
 }
 extend() { # id family frac [decision name]: resume a winning candidate to full length, its final evaluation, the prediction check
