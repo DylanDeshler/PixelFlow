@@ -43,6 +43,8 @@
 #       N/2, N/4, N/8 at its lr then train to the study's investments: T_early = T25 (25k updates), T_full = T100 (100k)
 #   D8  latent lr (W192, full data, T_full): from 2e-4 (SiT / DiTo's AdamW 1e-4 at batch 256, sqrt batch scaling; Muon), 4
 #   D9  latent weight decay: 2 candidates
+#   D9b anchor: the W192 latent generator on MAR's KL-16 (an established ImageNet tokenizer) vs on DiTo, 1 candidate; DiTo more
+#       than 10% worse stops the study (a pixel win would partly be a weak-latent artifact)
 #   D10 N/8 lr per family (W192): from the full-data lr, 3 candidates each (N/4, N/2: the full-data lr)
 # Order (the hypothesis at full data as early as possible): D1-D9 (all tuning on full data, incl. the full-data tokenizer to
 # T100), then the FULL-DATA STUDY: its matrix (N x {W192, W256, S} x {pixel, latent T_early, latent T_full}; 3 cells are tuning
@@ -538,6 +540,27 @@ recipe() { # family frac width -> its recipe: the tuned lr (pixel: S's at width 
     local s; s=$([ "$1" = pixel ] && echo "$PIX_S" || echo "$LAT_S")
     if [ "$1" = pixel ]; then echo "$PS --blr=$lr --weight_decay=$(wd_of $s $lr)"; else echo "$COND --blr=$lr --weight_decay=$(wd_of $s $lr)"; fi
 }
+
+# ---- 5b. anchor: is the DiTo latent a fair latent baseline? (D9b) ---------------------------------------------------------------------
+# The same latent generator (W192, the tuned latent recipe) on an established tokenizer: MAR's KL-16 (ImageNet-1k only, f16 c16;
+# patch 1 -> 64 tokens, as DiTo f8 with patch 2 and pixel /16). Not cost-matched (its training compute is not ours to count): it
+# asks only whether our latents are a handicapped latent baseline, in which case a pixel win would partly be an artifact. Both
+# judged as the tuning candidates (predicted converged guided FID from evals <= CAND_MAX epochs, each with its tokenizer's floor);
+# DiTo more than ANCHOR_RATIO (1.10) worse stops the study (ACCEPT_ANCHOR=1 continues).
+[ -e "$DATA/latents_mar-kl16/meta.json" ] || step anchor_latents python prepare_latents.py --data_dir=$DATA --vae=mar-kl16
+step anchor_rfid2k python latent_rfid.py --data_dir=$DATA --vae=mar-kl16 --num_images=2000 # its prediction floor
+short anchor_mar_kl16 latent 1 0 $(width_flags 192) $(recipe latent 1 192) --vae=mar-kl16 --patch_size=1
+cand_check anchor_mar_kl16 || exit 1
+rank anchor "$LW" anchor_mar_kl16 >/dev/null || exit 1
+python -c "
+import json, sys
+rows = {r['id']: r['projected'] for r in json.load(open(sys.argv[1]))['rows']}
+dito, mar = rows[sys.argv[2]], rows['anchor_mar_kl16']
+print(f'>>> anchor (W192 latent, predicted converged guided FID-2K): DiTo-$TOK_SIZE T100 {dito:.2f} vs MAR KL-16 {mar:.2f} (ratio {dito / mar:.3f}; limit ${ANCHOR_RATIO:-1.10})')
+sys.exit(0 if dito / mar <= float('${ANCHOR_RATIO:-1.10}') else 1)" "$D/anchor.json" "$LW" \
+    || [ "${ACCEPT_ANCHOR:-0}" = 1 ] \
+    || { echo "=== the DiTo latents trail an established tokenizer: a pixel win could be a weak-latent artifact. Revisit the tokenizer"
+         echo "    (size, updates), or ACCEPT_ANCHOR=1 to continue (the gap is then reported with the frontier)"; exit 1; }
 
 # ---- matrix machinery: predict-and-stop cells, extended only where the pixel-vs-latent decision could depend on them ------------
 GRID_SETTLE="--settle_tol=0.02 --settle_patience=2 --settle_min_epochs=20 --settle_max_epochs=$CAP"
