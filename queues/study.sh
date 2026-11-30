@@ -278,9 +278,14 @@ import json, sys, predict_fid
 d = sys.argv[1]; s = json.load(open(d + '/settled.json'))
 g = predict_fid.history(d, 'val/guided_fid')
 if g and s.get('pred_guided'):
-    m = g[-1][1]
-    print(f\">>> prediction check {sys.argv[2]}: predicted converged guided FID {s['pred_guided']:.2f} at {s['epochs']:.0f} epochs, measured {m:.2f} at {g[-1][0]:.0f} ({s['pred_guided'] / m - 1:+.1%})\")
-    json.dump({'predicted': s['pred_guided'], 'measured': m, 'stopped_at_epochs': s['epochs']}, open(d + '/prediction_check.json', 'w'))" "$dir" "$id"
+    # like for like: the fit on the evals up to where the candidate stopped, evaluated at the extended run's last eval
+    fl = predict_fid.floor_of(d); e, m = g[-1]
+    pe = predict_fid.predict([x for x in g if x[0] <= s['epochs'] + 1e-6], e, fl)
+    pf = predict_fid.predict(g, $CAP, fl)
+    print(f\">>> prediction check {sys.argv[2]}: fit on <= {s['epochs']:.0f} epochs predicted {pe:.2f} at epoch {e:.0f}, measured {m:.2f} ({pe / m - 1:+.1%});\"
+          f\" epoch-$CAP prediction {s['pred_guided']:.2f} then, {pf:.2f} from all {len(g)} evals\")
+    json.dump({'stopped_at_epochs': s['epochs'], 'measured_epochs': e, 'measured': m, 'predicted_at_measured': pe,
+               'predicted_target': s['pred_guided'], 'predicted_target_all_evals': pf}, open(d + '/prediction_check.json', 'w'))" "$dir" "$id"
     return 0
 }
 backfill_guided() { # id: a pixel run trained without the in-loop guided FID: score its kept checkpoints up to $CAND_MAX epochs the way
