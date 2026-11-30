@@ -144,12 +144,17 @@ train_gen() { # id family(pixel|latent) args...: a full run, then its final eval
     done_ok "$id" || return 1
     final_eval "$id" "$fam"
 }
+# CFG is applied only for t in [0.1, 1] (JiT's guidance interval) in every evaluation: both trainers' in-loop evals and train_latent's
+# final evals use it by default; eval_jit.py defaults to the whole trajectory, so the pixel final evals pass it. EV versions the final
+# evaluations' step names: evaluations made before eval_jit got the interval (whole-trajectory guidance) are redone.
+GUIDE_INTERVAL="--interval_min=0.1 --interval_max=1.0"
+EV=g
 eval_one() { # step id family ckpt-iter sigma n-search n-final out-dir [extra]: one guided search (or a fixed scale)
     local name=$1 id=$2 fam=$3 it=$4 sig=$5 ns=$6 nf=$7 out=$8 extra=${9:-}
     local dir; dir=$(rdir "$id")
     if [ "$fam" = pixel ]; then
         step "$name" python eval_jit.py --ckpt="$dir/ckpt_$it.pt" --data_dir=$DATA --phema_std=$sig --sweep_num_images=$ns \
-            --final_num_images=$nf --out_dir="$out" $extra
+            --final_num_images=$nf --out_dir="$out" $GUIDE_INTERVAL $extra
     else
         step "$name" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$dir" --init_from=resume --eval_phema=$sig \
             --eval_at=$it --fid_num_images=$ns --eval_final_images=$([ "$nf" -gt "$ns" ] && echo "$nf" || echo 0) --eval_out_dir="$out" $extra
@@ -159,23 +164,23 @@ final_eval() { # id family [ckpt-iter] [tag]: CFG first (6-scale search, 2K, pos
                # at that scale, then the best pair re-scored at FID-10K on fresh samples -> {run}/eval_{tag}, {tag}_choice.txt
     local id=$1 fam=$2 dir; dir=$(rdir "$id")
     local it=${3:-$(final_iter "$dir")} tag=${4:-final}
-    eval_one "${id}_${tag}${it}_cfg" "$id" "$fam" "$it" 0.10 2000 2000 "$dir/eval_${tag}_cfg" "--cfg_search=6"
+    eval_one "${id}_${tag}${it}${EV}_cfg" "$id" "$fam" "$it" 0.10 2000 2000 "$dir/eval_${tag}_cfg" "--cfg_search=6"
     local c; c=$(eval_cfg "$dir/eval_${tag}_cfg") || return 1
     local fixed; fixed=$([ "$fam" = pixel ] && echo "--cfgs=$c" || echo "--eval_cfgs=$c")
     local bs=0.10 bf s v; bf=$(eval_fid "$dir/eval_${tag}_cfg")
     for s in 0.02 0.05; do
-        eval_one "${id}_${tag}${it}_ema$s" "$id" "$fam" "$it" "$s" 2000 2000 "$dir/eval_${tag}_ema$s" "$fixed"
+        eval_one "${id}_${tag}${it}${EV}_ema$s" "$id" "$fam" "$it" "$s" 2000 2000 "$dir/eval_${tag}_ema$s" "$fixed"
         v=$(eval_fid "$dir/eval_${tag}_ema$s"); [ -n "$v" ] || return 1
         if lt "$v" "$bf"; then bf=$v; bs=$s; fi
     done
-    eval_one "${id}_${tag}${it}" "$id" "$fam" "$it" "$bs" 10000 10000 "$dir/eval_$tag" "$fixed --seed=1"
-    done_ok "${id}_${tag}${it}" || return 1
+    eval_one "${id}_${tag}${it}${EV}" "$id" "$fam" "$it" "$bs" 10000 10000 "$dir/eval_$tag" "$fixed --seed=1"
+    done_ok "${id}_${tag}${it}${EV}" || return 1
     echo "$bs $c" > "$dir/${tag}_choice.txt"
-    echo "$it" > "$dir/${tag}_at.txt"
+    echo "$it$EV" > "$dir/${tag}_at.txt"
 }
 final_done() { # id: its final evaluation is at its current last checkpoint
     local dir; dir=$(rdir "$1")
-    [ -e "$dir/final_at.txt" ] && [ "$(cat "$dir/final_at.txt")" = "$(final_iter "$dir")" ]
+    [ -e "$dir/final_at.txt" ] && [ "$(cat "$dir/final_at.txt")" = "$(final_iter "$dir")$EV" ]
 }
 fid50k() { # id family: fresh FID-50K at the final choice (seed 2)
     local id=$1 fam=$2 dir; dir=$(rdir "$id")
@@ -207,7 +212,7 @@ if [ "${PREFLIGHT:-1}" = 1 ]; then # every new code path for a few minutes, so a
     P=$STUDY/preflight
     step pre_pixel python train_jit.py $PIX_BASE $(width_flags 192) --kv_prefix_len=32 --kv_prefix_class_tokens=True --aux_lr_mult=0.5 \
         --train_frac=0.125 --max_updates=200 --eval_every_epochs=1000 --budget_keep=1/2,1 --fid_num_images=1000 --out_dir=$P/pixel
-    step pre_pixel_eval python eval_jit.py --ckpt=$P/pixel/ckpt_200.pt --data_dir=$DATA --phema_std=0.10 --cfg_search=3 \
+    step pre_pixel_eval python eval_jit.py --ckpt=$P/pixel/ckpt_200.pt --data_dir=$DATA --phema_std=0.10 --cfg_search=3 $GUIDE_INTERVAL \
         --sweep_num_images=1000 --final_num_images=2000 --out_dir=$P/pixel/eval
     step pre_dito python train_dito.py --data_dir=$DATA --size=$TOK_SIZE --max_updates=400 --eval_every=200 --eval_images=1000 \
         --converge_tol=0.02 --converge_min_updates=200 --out_dir=$P/dito
