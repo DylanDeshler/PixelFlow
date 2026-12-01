@@ -753,7 +753,8 @@ class FMEulerSampler:
 DITO_SIZES = { # encoder ch (f8c4: ch_mult 1, 2, 4, 4), UNet c0 / c1 / c2 (pe_dim 320, t_dim 1280 as the official configs)
     'B': dict(enc_ch=128, c0=128, c1=256, c2=512), # configs/experiments/dito-B-f8c4.yaml
     'L': dict(enc_ch=128, c0=192, c1=384, c2=768), # dito-L-f8c4.yaml
-    'S': dict(enc_ch=64, c0=64, c1=128, c2=256),   # not in the paper: half of B's channels
+    'S': dict(enc_ch=128, c0=64, c1=128, c2=256),  # not in the paper: half of B's UNet channels; the paper's encoder (the official
+                                                   # sizes scale only the decoder UNet: f8c4 at ch 128 for B, L and XL)
 }
 
 

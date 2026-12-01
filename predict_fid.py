@@ -26,8 +26,11 @@ FULL_TRAIN = 1281167 # ImageNet-1k training images: the epoch unit for every run
 
 def predict(points, target, floor=0.0):
     # F = floor + A x^-a: the floor is the run's measured asymptote bound (floor_of), so a run approaching it is not extrapolated
-    # as if it could keep falling toward zero
-    pts = sorted((float(x), float(f)) for x, f in points if f is not None and np.isfinite(f) and f > floor)
+    # as if it could keep falling toward zero; if a measured value reaches the floor, it is lowered to 0.9 x the lowest value
+    good = [(float(x), float(f)) for x, f in points if f is not None and np.isfinite(f)]
+    if good and min(f for _, f in good) <= floor: # a measured value at or below the floor: the floor is not a bound for this run
+        floor = 0.9 * min(f for _, f in good)
+    pts = sorted((x, f) for x, f in good if f > floor)
     if len(pts) < 3:
         return None
     X, F = np.array(pts).T

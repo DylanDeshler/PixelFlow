@@ -7,7 +7,7 @@ synchronization and decoder sampler are the paper's, unchanged; what differs is 
   optimizer  Muon (match_rms_adamw) on the hidden conv filters and linear weights of encoder and decoder, AdamW on the rest:
              the first and last conv of each network, the 1x1 latent conv, the time embedding, norms and biases (Muon's
              guidance: input / output layers and gains on AdamW). --lr is the shared peak lr, --aux_lr_mult scales AdamW's.
-             The paper: AdamW 1e-4, batch 64, no EMA (kept: batch 64 default, no EMA)
+             The paper: AdamW 1e-4, batch 64, no EMA (kept: batch 64; added: post-hoc EMA, --phema_stds)
   schedule   linear warm-up over --warmup_updates, then constant; run length by --max_updates (or converged by rFID)
 Evaluation every --eval_every updates on balanced held-out images: rFID (reconstructions decoded with the paper's 50 Euler
 steps, against the training-set reference stats, as latent_rfid.py), PSNR and the decoder's loss; a checkpoint is kept at
@@ -44,7 +44,7 @@ data_dir = ''
 runs_root = 'runs'
 out_dir = '' # default {runs_root}/{dataset}/dito-{size}/{changes}
 init_from = 'scratch' # or 'resume'
-size = 'B' # 'B' (paper), 'L' (paper), 'S' (half of B's channels; not in the paper)
+size = 'B' # 'B' (paper), 'L' (paper), 'S' (half of B's UNet channels with the paper's encoder; not in the paper)
 train_frac = 1.0
 batch_size = 64 # the paper's
 gradient_accumulation_steps = 1
@@ -60,6 +60,12 @@ max_updates = 100000
 zaug_p = 0.1 # noise synchronization probability (the paper's noise-sync configs)
 # evaluation
 eval_every = 10000 # updates (0 = no evals, e.g. CPU smoke tests; the final checkpoint is still kept)
+phema_stds = '0.05,0.10' # post-hoc EMA (EDM2, phema.py), not in the paper: power-function EMAs of all tokenizer weights; each eval
+                         # scores every one, the rFID curve takes the best, and the kept ckpt_{iter}.pt holds that EMA's weights
+                         # (encoder + decoder, so latents and decoding use it); bf16 snapshots at every eval for other sigma_rel.
+                         # '' = off (the paper: no EMA)
+resume_every = 1000 # updates between refreshes of the resume checkpoint ckpt.pt (~9 min for DiTo-S at batch 64), so an interruption
+                    # loses at most this much; the kept ckpt_{iter}.pt (the investment axis) are still written only at evals
 eval_images = 5000 # rFID@5K as the paper (balanced classes; multiple of the class count)
 decode_steps = 50 # the paper's Euler steps
 converge_tol = 0.0 # > 0: stop when rFID improved by < this over the last third of training (jit_common.converged), as the generators
@@ -71,6 +77,8 @@ settle_target_updates = 300000
 settle_patience = 2
 settle_min_updates = 30000
 settle_max_updates = 100000
+settle_kill = 0.0 # > 0 (an lr candidate): also stop once the predicted rFID at settle_target_updates exceeds this, after
+                  # settle_min_updates (the study passes KILL x the best finished candidate's prediction: clearly worse, move on)
 log_interval = 100
 seed = 0
 device = 'cuda'
@@ -152,14 +160,30 @@ else:
     optimizer = adamw
     print(f"optimizer: AdamW lr {lr:.2e} (the paper's)")
 
+from phema import PowerEMA
+phema = PowerEMA(model.parameters(), [float(x) for x in phema_stds.split(',')]) if phema_stds else None
+_pnames = [n for n, _ in model.named_parameters()]
+best_std = phema.stds[-1] if phema else None # the EMA the kept checkpoints hold (re-chosen at every eval)
+
 iter_num, train_seconds, fid_hist = 0, 0.0, []
 if init_from == 'resume':
     ck = torch.load(os.path.join(out_dir, 'ckpt.pt'), map_location=device, weights_only=False)
     model.load_state_dict(ck['model'])
     optimizer.load_state_dict(ck['optimizer'])
     iter_num, train_seconds, fid_hist = ck['iter_num'], ck.get('train_seconds', 0.0), ck.get('fid_hist', [])
-    sampler.epoch = iter_num * batch_size // sampler.n
-    print(f"resumed at update {iter_num}")
+    if phema is not None:
+        if ck.get('phema'):
+            phema.load_state(ck['phema'], device)
+            best_std = ck.get('best_std', best_std)
+        else:
+            print(f"warning: {out_dir}/ckpt.pt has no post-hoc EMA state: the EMAs start from the current weights at update {iter_num}")
+    if 'sampler' in ck: # exact data-order position
+        sm = ck['sampler']
+        sampler.epoch, sampler.pos, sampler.perm = sm['epoch'], sm['pos'], np.asarray(sm['perm'])
+        sampler.rng.bit_generator.state = sm['rng']
+    else: # older checkpoints: the epoch count only
+        sampler.epoch = iter_num * batch_size // sampler.n
+    print(f"resumed at update {iter_num}" + (f" (epoch {sampler.epoch}, position {sampler.pos:,})" if 'sampler' in ck else ''))
     del ck
 
 with open(os.path.join(out_dir, 'config.json'), 'w') as f:
@@ -205,14 +229,38 @@ def evaluate():
     psnr = 10 * math.log10(1 / (mse / len(eval_idx)))
     return {'rfid': rfid, 'psnr': psnr, 'val_loss': float(np.mean(losses))}
 
+def ema_state_dict(std):
+    # the model's state dict with the parameters of the power EMA at sigma_rel std (buffers: the live model's)
+    sd = dict(model.state_dict())
+    sd.update(dict(zip(_pnames, phema.emas[phema.stds.index(std)])))
+    return sd
+
+def save_snapshots():
+    # bf16 power-EMA snapshots (phema.reconstruct rebuilds any sigma_rel at a snapshot step from these)
+    d = os.path.join(out_dir, 'phema')
+    os.makedirs(d, exist_ok=True)
+    for std, ema in zip(phema.stds, phema.emas):
+        path = os.path.join(d, f'phema-{iter_num:08d}-{std:.3f}.pt')
+        torch.save({'t': iter_num, 'std': std, 'params': _pnames, 'model': {n: e.detach().to('cpu', torch.bfloat16) for n, e in zip(_pnames, ema)}},
+                   path + '.tmp')
+        os.replace(path + '.tmp', path)
+
 def save(kept):
     state = {'model': model.state_dict(), 'iter_num': iter_num, 'train_seconds': train_seconds, 'fid_hist': fid_hist, 'config': config,
              'size': size, 'img_size': img_size, 'zaug_p': zaug_p, 'decode_steps': decode_steps,
              'train_pflops': iter_num * batch_size * train_gflops / 1e6, 'train_gflops_per_image': train_gflops,
              'encode_gflops': enc_gflops, 'decode_gflops': decode_gflops, 'encoder_params': n_enc, 'decoder_params': n_dec,
-             'train_images': sampler.n, 'train_frac': train_frac}
-    if kept: # the tokenizer at this investment (no optimizer state), for prepare_latents / latent_vae ('dito:<path>')
-        torch.save({k: v for k, v in state.items()}, os.path.join(out_dir, f'ckpt_{iter_num}.pt'))
+             'train_images': sampler.n, 'train_frac': train_frac,
+             # the data order's exact position, so a resume continues the epoch instead of replaying the first shuffle
+             'sampler': {'epoch': sampler.epoch, 'pos': sampler.pos, 'perm': sampler.perm, 'rng': sampler.rng.bit_generator.state}}
+    if kept: # the tokenizer at this investment (no optimizer or sampler state), for prepare_latents / latent_vae ('dito:<path>'):
+             # with the post-hoc EMA on, 'model' is the best-rFID EMA's weights
+        kst = {k: v for k, v in state.items() if k != 'sampler'}
+        if phema is not None:
+            kst.update({'model': ema_state_dict(best_std), 'ema_std': best_std})
+        torch.save(kst, os.path.join(out_dir, f'ckpt_{iter_num}.pt'))
+    if phema is not None:
+        state.update({'phema': phema.state(), 'best_std': best_std})
     torch.save({**state, 'optimizer': optimizer.state_dict()}, os.path.join(out_dir, 'ckpt.pt.tmp'))
     os.replace(os.path.join(out_dir, 'ckpt.pt.tmp'), os.path.join(out_dir, 'ckpt.pt'))
 
@@ -223,7 +271,24 @@ while True:
     if iter_num > 0 and eval_every <= 0 and iter_num == max_updates:
         save(kept=True)
     if iter_num > 0 and eval_every > 0 and (iter_num % eval_every == 0 or iter_num == max_updates):
-        r = evaluate()
+        if phema is None:
+            r = evaluate()
+        else: # every tracked EMA, swapped into the model in turn; the curve takes the best
+            raw = [p.detach().clone() for p in model.parameters()]
+            by_std = {}
+            for std, ema in zip(phema.stds, phema.emas):
+                with torch.no_grad():
+                    for p_, e in zip(model.parameters(), ema):
+                        p_.copy_(e)
+                by_std[std] = evaluate()
+            with torch.no_grad():
+                for p_, w in zip(model.parameters(), raw):
+                    p_.copy_(w)
+            del raw
+            best_std = min(by_std, key=lambda k: by_std[k]['rfid'])
+            r = dict(by_std[best_std], ema_std=best_std, rfid_by_ema={f'{k:g}': v['rfid'] for k, v in by_std.items()})
+            print("post-hoc EMA rFID: " + ', '.join(f"sigma_rel {k:g} {v['rfid']:.2f}" for k, v in by_std.items()) + f" -> {best_std:g}")
+            save_snapshots()
         fid_hist.append((iter_num, r['rfid']))
         pf = iter_num * batch_size * train_gflops / 1e6
         print(f"update {iter_num}: rFID-{len(eval_idx) / 1000:g}k {r['rfid']:.2f}, PSNR {r['psnr']:.2f} dB, val loss {r['val_loss']:.4f}; "
@@ -232,9 +297,16 @@ while True:
             f.write(json.dumps({'iter': iter_num, 'train_pflops': pf, 'train_hours': train_seconds / 3600, **r}) + '\n')
         if settle_tol > 0:
             import predict_fid
-            preds = [predict_fid.predict(fid_hist[:i], settle_target_updates) for i in range(1, len(fid_hist) + 1)]
+            # floor: real held-out images' FID at the eval's sample count ({data_dir}/fid_real_{n}k.json, latent_rfid.py --real_only)
+            try:
+                _fl = float(json.load(open(os.path.join(data_dir, f'fid_real_{len(eval_idx) // 1000}k.json')))['fid_real'])
+            except (OSError, KeyError, ValueError):
+                _fl = 0.0
+            preds = [predict_fid.predict(fid_hist[:i], settle_target_updates, _fl) for i in range(1, len(fid_hist) + 1)]
             why = 'reached settle_max_updates' if iter_num >= settle_max_updates else \
-                  ('rFID prediction settled' if iter_num >= settle_min_updates and predict_fid.settled(preds, settle_tol, settle_patience) else None)
+                  ('rFID prediction settled' if iter_num >= settle_min_updates and predict_fid.settled(preds, settle_tol, settle_patience) else
+                   (f'killed: predicted rFID {preds[-1]:.2f} > {settle_kill:.2f}' if settle_kill > 0 and iter_num >= settle_min_updates
+                    and preds[-1] is not None and preds[-1] > settle_kill else None))
             print(f"settle check: predicted rFID at {settle_target_updates:,} updates: {preds[-1]}" + (f" -> stopping: {why}" if why else ""))
             if why:
                 max_updates = iter_num
@@ -248,6 +320,9 @@ while True:
                 max_updates = iter_num
         save(kept=True)
         t_last = time.time()
+    elif iter_num > 0 and resume_every > 0 and iter_num % resume_every == 0 and iter_num < max_updates:
+        save(kept=False) # resume point only
+        t_last = time.time() # (the save is not counted in the throughput)
     if iter_num >= max_updates:
         break
     scale = min(1.0, iter_num / warmup_updates) if warmup_updates > 0 else 1.0
@@ -266,6 +341,8 @@ while True:
         tot += loss.item() / gradient_accumulation_steps
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
+    if phema is not None:
+        phema.update(model.parameters(), iter_num + 1) # t = optimizer steps taken, counting this one
     iter_num += 1
     if iter_num % log_interval == 0:
         now = time.time()

@@ -34,6 +34,8 @@ p.add_argument('--min_ratio', type=float, default=1.25)
 p.add_argument('--target_epochs', type=float, default=100)
 p.add_argument('--max_epochs', type=float, default=50)
 p.add_argument('--alias', action='append', default=[])
+p.add_argument('--score', choices=('guided', 'rfid'), default='guided',
+               help="guided: a generator candidate's predicted converged guided FID; rfid: a tokenizer candidate's predicted rFID (settled.json)")
 a = p.parse_args()
 alias = {float(k): v for k, v in (x.split('=', 1) for x in a.alias)}
 seq_path = os.path.join(a.study, 'decisions', f'{a.prefix}search.json') # the proposed values, in order
@@ -47,11 +49,20 @@ def score(v):
     # the candidate's predicted converged guided FID (predict_fid on its in-loop guided curve), or None without enough evals yet
     import predict_fid
     d = os.path.join(a.study, 'runs', cid(v))
+    if a.score == 'rfid': # train_dito.py writes its prediction at the target when the candidate stops
+        f = os.path.join(d, 'settled.json')
+        if not os.path.exists(f):
+            return None
+        v = json.load(open(f)).get('pred_rfid')
+        return v if v is not None else float('inf') # finished without a prediction: failed, not pending
     if not os.path.exists(os.path.join(d, 'config.json')):
         return None
     done = os.path.exists(os.path.join(d, 'settled.json')) or os.path.islink(d) or cid(v) in alias.values()
     pts = predict_fid.history(d, 'val/guided_fid', a.max_epochs)
-    return predict_fid.predict(pts, a.target_epochs, predict_fid.floor_of(d)) if (done and len(pts) >= 3) else None
+    if not done:
+        return None
+    v = predict_fid.predict(pts, a.target_epochs, predict_fid.floor_of(d)) if len(pts) >= 3 else None
+    return v if v is not None else float('inf') # a finished candidate without a prediction counts as failed, never as pending
 
 
 seq = json.load(open(seq_path)) if os.path.exists(seq_path) else []
