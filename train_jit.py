@@ -1560,7 +1560,10 @@ if wandb_log:
 
 eval_iters = eval_every_epochs * iters_per_epoch
 from jit_common import fid_history, converged
-fid_hist = [h for h in fid_history(out_dir) if h[0] <= iter_num] if converge_tol > 0 else [] # the evals so far (resume)
+# the convergence rule's curve: the in-loop guided FID (what the study decides on) when it is measured, else the unguided FID
+fid_hist = ([(int(round(e * FULL_TRAIN / effective_batch_size)), v) for e, v in predict_fid.history(out_dir, 'val/guided_fid')] if guided_eval else
+            fid_history(out_dir)) if converge_tol > 0 else []
+fid_hist = [h for h in fid_hist if h[0] <= iter_num] # the evals so far (resume)
 if iter_num > 0 and os.path.isdir(os.path.join(out_dir, 'diagnostics')): # the prediction histories and the last guided scale
     _cut = iter_num * effective_batch_size / FULL_TRAIN + 1e-9
     hist_fid[:] = [h for h in predict_fid.history(out_dir, 'val/fid') if h[0] <= _cut]
@@ -1626,8 +1629,8 @@ while True:
                 with open(os.path.join(out_dir, 'settled.json'), 'w') as _f:
                     json.dump({'iter': iter_num, 'epochs': _ep, 'reason': _why, 'pred_guided': _p, 'pred_fid': eval_log.get('pred/fid_at_target'),
                                'preds': settle_preds}, _f, indent=1)
-        if converge_tol > 0:
-            fid_hist.append((iter_num, float(fid)))
+        if converge_tol > 0 and (not guided_eval or eval_log.get('val/guided_fid') is not None):
+            fid_hist.append((iter_num, float(eval_log['val/guided_fid'] if guided_eval else fid)))
             _conv, _detail = converged(fid_hist, converge_tol, converge_window, converge_patience, converge_min_epochs * iters_per_epoch)
             if _detail:
                 print(f"convergence check: {_detail}" + (" -> converged, stopping" if _conv else ""))

@@ -172,7 +172,7 @@ fid_interval_min = 0.1
 fid_interval_max = 1.0
 num_sampling_steps = 50
 gen_batch_size = 256
-probe_blocks = '4,8,12'
+probe_blocks = '4,8,12' # '' = no kNN / linear probe diagnostics (queues/study.sh: the in-loop eval's cost is then sampling + FID only)
 probe_ts = '1.0,0.75,0.5,0.25,0.1'
 probe_train_images = 10000
 probe_val_images = 5000
@@ -523,7 +523,7 @@ if fd_dino:
     dino = DinoFD(device)
     dino_ref = dino.reference(pix, n_per_class=10, cache=os.path.join(data_dir, 'fd_dino_ref_10pc.npz')) # the same reference as train_jit.py
 spaced = lambda n, k: np.linspace(0, n - 1, min(k, n)).round().astype(np.int64) # as train_jit.py: the same images
-pb = [int(b) for b in probe_blocks.split(',') if int(b) <= depth]
+pb = [int(b) for b in probe_blocks.split(',') if b and int(b) <= depth]
 pts = [float(t) for t in probe_ts.split(',')]
 probe_train = train_data.get(spaced(len(train_data), probe_train_images), flip=False)
 probe_val = val_data.get(spaced(len(val_data), probe_val_images), flip=False)
@@ -627,10 +627,11 @@ def evaluate(step):
         out = generate_and_score(sampler_model, metrics, ref_stats, fid_num_images, num_classes, device, ctx, cfg=fid_cfg,
                                  interval=(fid_interval_min, fid_interval_max), steps=num_sampling_steps, method='heun', batch_size=gen_batch_size,
                                  on_batch=(lambda x, labels=None: dino_feats.append(dino.features(x))) if fd_dino else None)
-        net.eval()
-        tr, va = probe_features(probe_train[0], 'probe features, train'), probe_features(probe_val[0], 'probe features, held-out')
-        net.train()
-    probes = diag_lib.run_probes(tr, torch.from_numpy(probe_train[1]).to(device), va, torch.from_numpy(probe_val[1]).to(device), num_classes)
+        if pb:
+            net.eval()
+            tr, va = probe_features(probe_train[0], 'probe features, train'), probe_features(probe_val[0], 'probe features, held-out')
+            net.train()
+    probes = diag_lib.run_probes(tr, torch.from_numpy(probe_train[1]).to(device), va, torch.from_numpy(probe_val[1]).to(device), num_classes) if pb else {}
     log.update({'val/fid': out['fid'], 'val/is': out['is']})
     if guided_eval and phema is not None:
         log.update(guided_eval_log(step))
@@ -651,10 +652,11 @@ def evaluate(step):
         log[f'probe/linear_block{b:02d}_t{t:.2f}'] = r['linear']
     with open(os.path.join(out_dir, 'diagnostics', f'diag_{step}.json'), 'w') as f:
         json.dump({'iter': step, 'scalars': log, 'probes': {f'block{b}_t{t}': r for (b, t), r in probes.items()}}, f)
-    bmid = pb[len(pb) // 2]
+    bmid = pb[len(pb) // 2] if pb else None
     print(f"iter {step} (epoch {step / iters_per_epoch:.2f}): val loss {log['eval/val_loss']:.4f}, FID-{fid_num_images / 1000:g}k {out['fid']:.2f}, "
-          f"IS {out['is']:.1f} (cfg {fid_cfg})" + (f", FD-DINOv2 {log['val/fd_dino']:.1f}" if fd_dino else '') + f"; probes block {bmid} t=0.5: kNN {probes[(bmid, 0.5)]['knn']:.2f}, linear {probes[(bmid, 0.5)]['linear']:.2f} "
-          f"(eval {(time.time() - t0) / 60:.1f} min)")
+          f"IS {out['is']:.1f} (cfg {fid_cfg})" + (f", FD-DINOv2 {log['val/fd_dino']:.1f}" if fd_dino else '')
+          + (f"; probes block {bmid} t=0.5: kNN {probes[(bmid, 0.5)]['knn']:.2f}, linear {probes[(bmid, 0.5)]['linear']:.2f}" if pb else '')
+          + f" (eval {(time.time() - t0) / 60:.1f} min)")
     return out['fid']
 
 def save_phema_snapshots():
@@ -731,7 +733,10 @@ fetch = lambda: train_data.get(sampler.next(), flip=True, rng=rng)
 pending = pool.submit(fetch)
 eval_iters, save_iters = eval_every_epochs * iters_per_epoch, save_every_epochs * iters_per_epoch
 from jit_common import fid_history, converged
-fid_hist = [h for h in fid_history(out_dir) if h[0] <= iter_num] if converge_tol > 0 else [] # the evals so far (resume)
+# the convergence rule's curve: the in-loop guided FID (what the study decides on) when it is measured, else the unguided FID
+fid_hist = ([(int(round(e * FULL_TRAIN / batch_size)), v) for e, v in predict_fid.history(out_dir, 'val/guided_fid')] if guided_eval else
+            fid_history(out_dir)) if converge_tol > 0 else []
+fid_hist = [h for h in fid_hist if h[0] <= iter_num] # the evals so far (resume)
 if iter_num > 0 and os.path.isdir(os.path.join(out_dir, 'diagnostics')): # the prediction histories and the last guided scale
     _cut = iter_num * batch_size / FULL_TRAIN + 1e-9
     hist_fid[:] = [h for h in predict_fid.history(out_dir, 'val/fid') if h[0] <= _cut]
@@ -762,8 +767,8 @@ while True:
                 with open(os.path.join(out_dir, 'settled.json'), 'w') as _f:
                     json.dump({'iter': iter_num, 'epochs': _ep, 'reason': _why, 'pred_guided': _p, 'pred_fid': last_log.get('pred/fid_at_target'),
                                'preds': settle_preds}, _f, indent=1)
-        if converge_tol > 0:
-            fid_hist.append((iter_num, float(_fid)))
+        if converge_tol > 0 and (not guided_eval or last_log.get('val/guided_fid') is not None):
+            fid_hist.append((iter_num, float(last_log['val/guided_fid'] if guided_eval else _fid)))
             _conv, _detail = converged(fid_hist, converge_tol, converge_window, converge_patience, converge_min_epochs * iters_per_epoch)
             if _detail:
                 print(f"convergence check: {_detail}" + (" -> converged, stopping" if _conv else ""))

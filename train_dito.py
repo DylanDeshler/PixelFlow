@@ -164,6 +164,8 @@ from phema import PowerEMA
 phema = PowerEMA(model.parameters(), [float(x) for x in phema_stds.split(',')]) if phema_stds else None
 _pnames = [n for n, _ in model.named_parameters()]
 best_std = phema.stds[-1] if phema else None # the EMA the kept checkpoints hold (re-chosen at every eval)
+print(f"post-hoc EMA: sigma_rel {phema.stds} (each scored at every eval)" if phema else "post-hoc EMA: off")
+print(f"checkpoints: resume point ckpt.pt every {resume_every} updates" + (f"; kept ckpt_<update>.pt + EMA snapshots every {eval_every} (evals)" if eval_every > 0 else ''))
 
 iter_num, train_seconds, fid_hist = 0, 0.0, []
 if init_from == 'resume':
@@ -321,7 +323,9 @@ while True:
         save(kept=True)
         t_last = time.time()
     elif iter_num > 0 and resume_every > 0 and iter_num % resume_every == 0 and iter_num < max_updates:
+        _ts = time.time()
         save(kept=False) # resume point only
+        print(f"update {iter_num}: resume checkpoint saved ({time.time() - _ts:.1f}s)")
         t_last = time.time() # (the save is not counted in the throughput)
     if iter_num >= max_updates:
         break

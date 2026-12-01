@@ -42,7 +42,8 @@
 #       on predicted rFID-2K at 100k updates; each trains until that prediction settles (18.75k-75k updates, in-loop rFID-2K every
 #       6.25k), stopped early once 10% worse than the best so far. Used unchanged at every tokenizer size (tune small, use big)
 #   Tokenizer axis: DiTo-S (D7's winner) and DiTo-B at that lr, each trained until its prediction settles; their rFID curves fit
-#       the tokenizer law r(size, updates), and W192 latent probes on ~3 checkpoints per size fit how generation follows rFID
+#       the tokenizer law r(size, updates). Link runs (W192 latent) fit how generation follows rFID, chosen sequentially
+#       (link_plan.py): each size's last checkpoint (free: tuned run / grid cell), then 1-2 checkpoints in the widest rFID gap
 #   D8  latent lr (W192, full data, DiTo-S): from 2e-4 (SiT / DiTo's AdamW 1e-4 at batch 256, sqrt batch scaling; Muon), 4
 #   D9  latent weight decay: 2 candidates
 #   D9b anchor (after the tokenizer axis): the W192 latent generator on MAR's KL-16, compared with the DiTo probes at equal rFID
@@ -78,9 +79,11 @@ TOK_TARGET=100000 # tokenizer updates at which predicted rFID is compared and se
 TOK_MIN=18750 # every tokenizer trains until its predicted rFID at TOK_TARGET settles: at least TOK_MIN updates, at most TOK_MAX
 TOK_MAX=75000
 TOK_EVERY=6250 # in-loop rFID-2K every this many updates (prediction floor: real FID-2K, as the generators' guided FID-2K)
-EVAL="--phema_stds=0.02,0.05,0.10 --phema_dtype=bfloat16 --fid_num_images=10000 --guided_eval=True --converge_tol=0.02 --converge_patience=2 --warmup_updates=500"
+EVAL="--phema_stds=0.02,0.05,0.10 --phema_dtype=bfloat16 --fid_num_images=10000 --guided_eval=True --converge_tol=0.02 --converge_patience=2 --warmup_updates=500" # (convergence stop: on the in-loop guided FID curve)
 PIX_BASE="config/jit_in1k_128.py --optimizer_type=muon --data_dir=$DATA $EVAL --diag=False --trend_plots=False --progress_gif=False --mup_base_width=192" # (the diagnostic suite does not feed the study)
-LAT_BASE="--data_dir=$DATA --recipe=sit --optimizer_type=muon --patch_size=2 $EVAL --mup_base_width=192" # SiT / DiT objective (v, uniform t), Muon
+LAT_BASE="--data_dir=$DATA --recipe=sit --optimizer_type=muon --patch_size=2 $EVAL --mup_base_width=192 --fid_num_images=2000 --probe_blocks=" # SiT / DiT objective (v, uniform t), Muon
+# (latent in-loop evals: every image is decoded by DiTo's 50-step UNet, ~5 TFLOPs each, so the unguided FID is 2K and the probe
+#  diagnostics are off; the guided FID-2K that drives the decisions is unchanged, final evaluations pass their own sample counts)
 width_flags() { echo "--hidden_size=$1 --num_heads=$(( $1 / 64 ))"; }
 len_flags() { # epochs data-fraction -> run length, eval spacing and minimum length in full-data epochs (subsets: same updates)
     python -c "e, f = float('$1'), float('$2'); print(f'--epochs={int(round(e / f))} --eval_every_epochs={int(round(5 / f))} --converge_min_epochs={int(round(20 / f))}' + ('' if f >= 1 else f' --train_frac={f:g}'))"
@@ -588,25 +591,36 @@ matrix() { # frac: the cells of one data size, then up to 3 extension passes (ex
 }
 
 # ---- 5c. the tokenizer axis and the rFID -> generation link ----------------------------------------------------------------------------
-# Every size in TOK_SIZES at the tuned lr (DiTo-$TOK_TUNE_SIZE is D7's winner); each one's rFID curve (in-loop, every TOK_EVERY updates)
-# fits the tokenizer law r(size, updates) in frontier.py. W192 latent probes (predict-and-stop, the tuned latent recipe) on up to 3
-# checkpoints per size (its last, ~1/2 and ~1/4 of its updates) measure how generation follows the tokenizer's rFID: the frontier's
-# latent model F = E + c r + A N^-a + B T^-b + G D^-g. The tuned latent W192 run is the probe at DiTo-$TOK_TUNE_SIZE's last checkpoint.
+# Every size in TOK_SIZES at the tuned lr (DiTo-$TOK_TUNE_SIZE is D7's winner); their rFID curves (in-loop, every TOK_EVERY updates) fit
+# the tokenizer law r(size, updates) in frontier.py. Link runs (W192 latent, the tuned recipe, predict-and-stop) fit how generation
+# follows rFID (the frontier's latent model F = E + c r + ...), chosen sequentially (link_plan.py): the free end points first, each
+# size's last checkpoint at W192 (DiTo-$TOK_TUNE_SIZE: the tuned latent run; the others: their W192 grid cells, run here early), then
+# one checkpoint in the widest rFID gap; another only if the line through the rest misses it by more than LINK_TOL (5%), at most
+# LINK_MAX (2) intermediate runs.
 for z in $TOK_SIZES; do tok_train $z 1; done
-probe_ckpts() { # size: up to 3 kept checkpoints spread over its run
-    local all n; all=$(tok_ckpts $1 1); n=$(echo "$all" | wc -l | tr -d ' ')
-    echo "$all" | awk -v n="$n" 'NR == n || NR == int((n + 1) / 2) || NR == int((n + 3) / 4)' | sort -nu \
-        | while read -r u; do echo "$(rdir "$(tok_id $1 1 $TOK_LR)")/ckpt_$u.pt"; done
-}
+LINK_ENDS=$LW
 for z in $TOK_SIZES; do
-    for ck in $(probe_ckpts $z); do
-        id=p_$(basename "$(dirname "$ck")")_$(basename "$ck" .pt | sed 's/ckpt_//')
-        [ "$ck" = "$(tok_last $TOK_TUNE_SIZE 1)" ] && id=$LW
-        latents "$ck"
-        [ -e "$STUDY/args/$id.fam" ] || echo latent > "$STUDY/args/$id.fam"
-        final_done "$id" || grid_cell $id latent 1 $(width_flags 192) $(recipe latent 1 192) --vae=dito:$ck || exit 1
-        final_done "$id" && manifest "$id" latent 192 1 "$ck"
-    done
+    [ $z = $TOK_TUNE_SIZE ] && continue
+    id=m_${z}_w192_frac1 # the matrix's cell (same id, family, width, recipe, tokenizer): reused there
+    echo latent > "$STUDY/args/$id.fam"
+    final_done "$id" || grid_cell $id latent 1 $(gen_width latent 192) $(recipe latent 1 192) --vae=dito:$(tok_last $z 1) || exit 1
+    LINK_ENDS="$LINK_ENDS,$id"
+done
+TOK_DIRS=$(for z in $TOK_SIZES; do echo -n "$(rdir "$(tok_id $z 1 $TOK_LR)"),"; done)
+touch "$D/link_probes.txt"
+while true; do
+    ck=$(python link_plan.py next --study=$STUDY --cap=$CAP --tokenizers="$TOK_DIRS" --ends="$LINK_ENDS" \
+         --probes="$(paste -sd, "$D/link_probes.txt")" --tol=${LINK_TOL:-0.05} --max=${LINK_MAX:-2}) || exit 1
+    [ "$ck" = done ] && break
+    id=p_$(basename "$(dirname "$ck")")_$(basename "$ck" .pt | sed 's/ckpt_//')
+    grep -qx "$id" "$D/link_probes.txt" || echo "$id" >> "$D/link_probes.txt" # (listed before it runs: a restart resumes it)
+    mkdir -p "$(rdir "$id")"; echo "{\"ckpt\": \"$ck\"}" > "$(rdir "$id")/proposal.json"
+    latents "$ck"
+    echo latent > "$STUDY/args/$id.fam"
+    final_done "$id" || grid_cell $id latent 1 $(gen_width latent 192) $(recipe latent 1 192) --vae=dito:$ck || exit 1
+done
+for id in $(echo "$LINK_ENDS" | tr ',' ' ') $(cat "$D/link_probes.txt"); do # into the frontier's manifest
+    final_done "$id" && manifest "$id" latent 192 1 "$(python -c "import json, sys; print(json.load(open(sys.argv[1]))['resolved']['vae'].replace('dito:', ''))" "$(rdir "$id")/config.json")"
 done
 
 # ---- 5d. anchor: are DiTo latents a fair latent space? (D9b) ------------------------------------------------------------------------
@@ -614,7 +628,8 @@ done
 # 64 tokens, as DiTo f8 with patch 2 and pixel /16). Compared at equal reconstruction quality, not equal size: the probes'
 # predicted converged guided FID-2K against their tokenizers' rFID-2K (a line, F = a + c r), read at KL-16's rFID-2K, vs the KL-16
 # run's own prediction. More than ANCHOR_RATIO (1.10) worse there: DiTo latents are harder to model than their reconstruction quality
-# implies, and a pixel win would partly be that artifact: the study stops (ACCEPT_ANCHOR=1 continues).
+# implies, and a pixel win would partly be that artifact: the study stops (ACCEPT_ANCHOR=1 continues). Gated only when KL-16's rFID lies
+# within (or at most 20% below) the DiTo link range; farther out the line is an extrapolation, and the comparison is reported only.
 [ -e "$DATA/latents_mar-kl16/meta.json" ] || step anchor_latents python prepare_latents.py --data_dir=$DATA --vae=mar-kl16
 step anchor_rfid2k python latent_rfid.py --data_dir=$DATA --vae=mar-kl16 --num_images=2000 # its rFID-2K and prediction floor
 short anchor_mar_kl16 latent 1 0 $(width_flags 192) $(recipe latent 1 192) --vae=mar-kl16 --patch_size=1
@@ -633,9 +648,11 @@ c, a = np.polyfit([r for r, _ in pr], [f for _, f in pr], 1) if len(pr) >= 2 els
 fd = a + c * ra
 print('>>> anchor (W192 latent, predicted converged guided FID-2K vs tokenizer rFID-2K): DiTo probes ' + ', '.join(f'rFID {r:.1f} -> {f:.2f}' for r, f in sorted(pr))
       + f'; the DiTo line at KL-16\'s rFID {ra:.1f}: {fd:.2f}; MAR KL-16 measured {fa:.2f} (ratio {fd / fa:.3f}; limit {lim})')
-json.dump({'probes': pr, 'line': [float(a), float(c)], 'kl16': [ra, fa], 'ratio': fd / fa}, open(os.path.join(study, 'decisions', 'anchor.json'), 'w'))
-sys.exit(0 if fd / fa <= lim else 1)" "$STUDY" "$CAP" "${ANCHOR_RATIO:-1.10}" $(for z in $TOK_SIZES; do for ck in $(probe_ckpts $z); do
-        [ "$ck" = "$(tok_last $TOK_TUNE_SIZE 1)" ] && echo "$LW" || echo "p_$(basename "$(dirname "$ck")")_$(basename "$ck" .pt | sed 's/ckpt_//')"; done; done) \
+inside = ra >= 0.8 * min(r for r, _ in pr) # the line is read within (or just below) the DiTo range: a decision; farther out, a report
+json.dump({'probes': pr, 'line': [float(a), float(c)], 'kl16': [ra, fa], 'ratio': fd / fa, 'gated': inside}, open(os.path.join(study, 'decisions', 'anchor.json'), 'w'))
+if not inside:
+    print(f'    KL-16\'s rFID {ra:.1f} lies below the DiTo link range ({min(r for r, _ in pr):.1f}-{max(r for r, _ in pr):.1f}): the line is extrapolated, so this is reported, not gated')
+sys.exit(0 if (fd / fa <= lim or not inside) else 1)" "$STUDY" "$CAP" "${ANCHOR_RATIO:-1.10}" $(echo "$LINK_ENDS" | tr ',' ' ') $(cat "$D/link_probes.txt") \
     || [ "${ACCEPT_ANCHOR:-0}" = 1 ] \
     || { echo "=== at equal reconstruction quality the DiTo latents generate worse than KL-16's: a pixel win could partly be a latent-space"
          echo "    artifact. Revisit the tokenizer, or ACCEPT_ANCHOR=1 to continue (the gap is then reported with the frontier)"; exit 1; }
