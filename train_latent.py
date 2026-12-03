@@ -328,6 +328,8 @@ vae_train = vae_train or {'vae_train_pflops': 0.0, 'vae_train_complete': True, '
 if not vae_train['vae_train_complete']:
     print(f"note: {vae}'s training steps are unpublished; its training compute is not in train_pflops_offset (per image: "
           + ', '.join(f"{s['gflops_per_image']:.0f} GF" for s in vae_train['vae_train_stages'] if s['pflops'] is None) + ')')
+if vae_model is not None and hasattr(vae_model, 'compile_for_inference') and compile:
+    vae_model.compile_for_inference() # (after the FLOP counts above)
 sample_nfe = sampling_nfe(num_sampling_steps, 'heun', fid_cfg, (fid_interval_min, fid_interval_max))
 config['resolved'] = dict(model_name=f'latent-{depth}x{hidden_size}/{patch_size}', img_size=img_size_px, num_classes=num_classes,
                           effective_batch_size=batch_size, iters_per_epoch=iters_per_epoch, max_iters=max_iters, keep_at=sorted(keep_at), train_images=n_train,

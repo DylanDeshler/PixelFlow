@@ -76,7 +76,13 @@ def load_vae(name, device):
         vae.encode_mean = lambda x: vae.encode(x) # deterministic (no KL posterior): the LayerNorm'd encoder output
         vae.decode_img = lambda z: vae.decode(z) # the paper's Euler sampler from fresh noise
         vae.dito_record = {k: ck[k] for k in ('train_pflops', 'train_gflops_per_image', 'iter_num', 'train_images', 'train_frac', 'size')}
-        return vae.to(device).eval().requires_grad_(False)
+        vae = vae.to(device).eval().requires_grad_(False)
+        def _compile(): # in place, as train_dito.py (state-dict keys unchanged). Decoding is 50 UNet calls per image (~5 TFLOPs) and
+            if 'cuda' in str(device): # dominates the latent runs' evals; uncompiled it runs at about half the speed. Called by the user
+                vae.encoder.compile() # after any FLOP counting (the counter does not see inside compiled modules)
+                vae.renderer.compile()
+        vae.compile_for_inference = _compile
+        return vae
     if name == 'mar-kl16':
         from mar_vae import AutoencoderKL as MarKL
         vae = MarKL(embed_dim=16, ch_mult=(1, 1, 2, 2, 4)) # as MAR's main_mar.py builds it

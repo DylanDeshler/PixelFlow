@@ -73,6 +73,8 @@ ref_stats = load_ref_stats(ref_path)
 metrics = InceptionMetrics(args.device)
 from latent_vae import load_vae
 vae = load_vae(lmeta['vae'], args.device)
+if hasattr(vae, 'compile_for_inference'):
+    vae.compile_for_inference() # DiTo: the 50-step decode dominates this script
 
 feats = {'real': [], 'recon': []}
 mse = 0.0
