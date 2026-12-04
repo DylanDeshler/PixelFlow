@@ -6,8 +6,8 @@ the frontier). Numpy only, so the trainers, the queue's tools and frontier.py sh
                            tokenizers): log F = a + b log x by least squares, the first point dropped when >= 4 later ones
                            exist (the earliest eval sits off the power law), fitted as F = floor + A x^-a, evaluated at
                            x = target. None with < 3 points above the floor
-  floor_of(run)            the run's FID floor at the in-loop sample count: a latent run's tokenizer reconstruction FID, a pixel
-                           run's real held-out FID (both measured at 2K, latent_rfid.py)
+  floor_of(run)            the run's FID floor at the in-loop sample count: real held-out images' FID (2K, latent_rfid.py), for
+                           pixel and latent runs (guided latent FID can fall below its tokenizer's rFID, so that is no floor)
   settled(preds, tol, n)   the last n relative changes of a run's successive predictions are all < tol
   history(run, key)        [(full-data epochs, value)] of a scalar from a run's diagnostics/diag_*.json (both trainers)
 Backtests on the 80 / 120-epoch pixel runs (fit on <= 20 epochs): the 80-epoch value within ~1 FID; long extrapolations
@@ -40,19 +40,17 @@ def predict(points, target, floor=0.0):
 
 
 def floor_of(run, n_k=2):
-    # the lower bound of a run's FID-{n_k}K (the in-loop guided FID's sample count): a latent run's tokenizer reconstruction FID
-    # ({latent_dir}/rfid_{n}k.json, latent_rfid.py), a pixel run's real held-out FID ({data_dir}/fid_real_{n}k.json); 0 if not measured
+    # the lower bound of a run's FID-{n_k}K (the in-loop guided FID's sample count): real held-out images' FID at that count
+    # ({data_dir}/fid_real_{n}k.json, latent_rfid.py --real_only), for pixel and latent runs alike. (A latent run's tokenizer
+    # reconstruction FID is not a bound under guidance: guided latent FID falls below it, e.g. 35.3 vs rFID-2K 47.6.) 0 if not measured
     try:
         cfg = json.load(open(os.path.join(run, 'config.json')))
     except OSError:
         return 0.0
     res = cfg.get('resolved', {})
-    if res.get('vae') and res.get('latent_dir'):
-        path, key = os.path.join(res['latent_dir'], f'rfid_{n_k}k.json'), 'rfid'
-    else:
-        path, key = os.path.join(cfg.get('data_dir') or res.get('data_dir', ''), f'fid_real_{n_k}k.json'), 'fid_real'
+    path = os.path.join(cfg.get('data_dir') or res.get('data_dir', ''), f'fid_real_{n_k}k.json')
     try:
-        return float(json.load(open(path))[key])
+        return float(json.load(open(path))['fid_real'])
     except (OSError, KeyError, ValueError):
         return 0.0
 
