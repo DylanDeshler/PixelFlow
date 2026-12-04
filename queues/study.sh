@@ -46,7 +46,7 @@
 #       (link_plan.py): each size's last checkpoint (free: tuned run / grid cell), then 1-2 checkpoints in the widest rFID gap
 #   D8  latent lr (W192, full data, DiTo-S): from 2e-4 (SiT / DiTo's AdamW 1e-4 at batch 256, sqrt batch scaling; Muon), 4
 #   D9  latent weight decay: 2 candidates
-#   D9b anchor (after the tokenizer axis): the W192 latent generator on MAR's KL-16, compared with the DiTo probes at equal rFID
+#   D9b anchor (off by default, RUN_ANCHOR=1; after the tokenizer axis): the W192 latent generator on MAR's KL-16, vs DiTo at equal rFID
 #       (their FID-vs-rFID line read at KL-16's rFID); DiTo more than 10% worse stops the study (a latent-space artifact)
 #   D10 N/8 lr per family (W192): from the full-data lr, 3 candidates each (N/4, N/2: the full-data lr)
 # Order (the hypothesis at full data as early as possible): D1-D9 (all tuning on full data, tokenizers at DiTo-S), the tokenizer
@@ -68,6 +68,7 @@ TOK_TUNE_SIZE=${TOK_TUNE_SIZE:-S} # tokenizer hyperparameters are tuned at this 
 TOK_SIZES=${TOK_SIZES:-S B}       # ... and used at every size of the tokenizer axis (use big): the frontier's tokenizer term
 RUN_SEEDS=${RUN_SEEDS:-1}
 RUN_L=${RUN_L:-0}
+RUN_ANCHOR=${RUN_ANCHOR:-0} # the MAR KL-16 anchor (D9b), set aside for now
 FRACS="1 0.5 0.25 0.125"
 mkdir -p runs/queue_logs "$STUDY/decisions" "$STUDY/args" "$STUDY/runs"
 GPU_LOCK=runs/queue_logs/gpu.lock
@@ -630,6 +631,8 @@ done
 # run's own prediction. More than ANCHOR_RATIO (1.10) worse there: DiTo latents are harder to model than their reconstruction quality
 # implies, and a pixel win would partly be that artifact: the study stops (ACCEPT_ANCHOR=1 continues). Gated only when KL-16's rFID lies
 # within (or at most 20% below) the DiTo link range; farther out the line is an extrapolation, and the comparison is reported only.
+# Off by default (user, 2026-12-04: DiTo is doing well enough; MAR set aside, re-introduced if required): RUN_ANCHOR=1 runs it.
+if [ "${RUN_ANCHOR:-0}" = 1 ]; then # (body not indented: it holds a python -c program)
 [ -e "$DATA/latents_mar-kl16/meta.json" ] || step anchor_latents python prepare_latents.py --data_dir=$DATA --vae=mar-kl16
 step anchor_rfid2k python latent_rfid.py --data_dir=$DATA --vae=mar-kl16 --num_images=2000 # its rFID-2K and prediction floor
 short anchor_mar_kl16 latent 1 0 $(width_flags 192) $(recipe latent 1 192) --vae=mar-kl16 --patch_size=1
@@ -656,6 +659,7 @@ sys.exit(0 if (fd / fa <= lim or not inside) else 1)" "$STUDY" "$CAP" "${ANCHOR_
     || [ "${ACCEPT_ANCHOR:-0}" = 1 ] \
     || { echo "=== at equal reconstruction quality the DiTo latents generate worse than KL-16's: a pixel win could partly be a latent-space"
          echo "    artifact. Revisit the tokenizer, or ACCEPT_ANCHOR=1 to continue (the gap is then reported with the frontier)"; exit 1; }
+fi
 
 # ---- 6. the full-data study: matrix, frontier, frozen B forecasts, B (the hypothesis at full data, as early as possible) --------------
 matrix 1 || exit 1
