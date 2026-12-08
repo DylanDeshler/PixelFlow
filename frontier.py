@@ -445,6 +445,44 @@ if tok_th is not None: # the tokenizer law on each tokenizer's late evals, fitte
         out['backtests']['tokenizer law: late evals'] = {'n': len(e), 'mean_abs_log_err': float(np.mean(e))}
         print(f"  {'tokenizer law: late evals':<26} {len(e):>4} points: |log err| {np.mean(e):.3f}")
 
+# ---- in-loop FID-2K vs final FID-10K: does the 2K metric move the pixel-vs-latent picture? ----------------------------------------
+# Every finished run has both at its last checkpoint (in-loop: post-hoc EMA 0.10, tracked CFG, 2K samples; final: CFG search, then
+# the best EMA, 10K fresh samples). An offset that is the same for both families leaves the crossovers where they are (2K = 10K + c);
+# a family difference d shifts the 2K gap by d. Flagged when d exceeds a quarter of the typical measured pixel-vs-latent gap near
+# parity (or 0.5 FID): then the in-loop guided FID should use more samples (5K or 10K).
+offs = {}
+for r_ in runs:
+    if r_['final_fid'] is not None and r_['points']:
+        last = max(r_['points'], key=lambda p: p['it'])
+        offs.setdefault(r_['family'], []).append((r_['id'], last['fid'], r_['final_fid'], last['fid'] - r_['final_fid']))
+if len(offs) == 2:
+    print("\nin-loop guided FID-2K vs final FID-10K at each finished run's last checkpoint:")
+    for fam in sorted(offs):
+        for i, a, b, o in offs[fam]:
+            print(f"  {fam:<7} {i:<44} 2K {a:6.2f}  10K {b:6.2f}  offset {o:5.2f}")
+    mo = {f: float(np.mean([o for *_, o in v])) for f, v in offs.items()}
+    sd = {f: float(np.std([o for *_, o in v])) for f, v in offs.items()}
+    # the offset also grows with the FID level (finite-sample bias), so the family effect is read at equal level:
+    # offset = a + b FID-2K + d [pixel] (least squares); with < 4 runs, the plain difference of means
+    rows = [(a, 1.0 if f == 'pixel' else 0.0, o) for f, v in offs.items() for _, a, _, o in v]
+    if len(rows) >= 4 and len({x[1] for x in rows}) == 2:
+        X = np.array([[1.0, a, f] for a, f, _ in rows]); y = np.array([o for *_, o in rows])
+        (_, b_lvl, d), *_ = np.linalg.lstsq(X, y, rcond=None)
+        d = float(d)
+    else:
+        b_lvl, d = None, mo['pixel'] - mo['latent']
+    gaps = [abs(v) for fr in out.get('crossover', {}).values() for v in [x[1] for x in fr.get('measured_gap_points', [])]]
+    typical = float(np.median(gaps)) * 25 if gaps else None # log-gap -> FID-2K units near FID ~25
+    lim = max(0.5, 0.25 * typical) if typical else 0.5
+    flag = abs(d) > lim
+    out['fid2k_vs_10k'] = {'offsets': {f: [list(x) for x in v] for f, v in offs.items()}, 'mean_offset': mo, 'sd_offset': sd,
+                           'family_difference_at_equal_level': d, 'offset_per_fid2k': b_lvl, 'limit': lim, 'flag': flag}
+    print(f"  mean offset: pixel {mo['pixel']:.2f} (sd {sd['pixel']:.2f}), latent {mo['latent']:.2f} (sd {sd['latent']:.2f}); "
+          + (f"offset per FID-2K point {b_lvl:+.3f}; " if b_lvl is not None else '')
+          + f"family difference at equal level {d:+.2f} (limit {lim:.2f})"
+          + (" -> FLAG: the 2K metric shifts the pixel-vs-latent gap; raise the in-loop guided FID to 5K or 10K" if flag else
+             " -> the 2K metric leaves the picture unchanged (a shared offset)"))
+
 # ---- ledger ---------------------------------------------------------------------------------------------------------------------
 ledger = []
 for r_ in runs:
