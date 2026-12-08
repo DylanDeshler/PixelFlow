@@ -670,7 +670,26 @@ if [ ! -e "$STUDY/predictions_w768.json" ]; then
 fi
 sha256sum -c <(echo "$(cat "$STUDY/predictions_w768.json.sha256")  $STUDY/predictions_w768.json") >/dev/null 2>&1 \
     || { echo "=== predictions_w768.json changed after freezing: stopping"; exit 1; }
-for sys_ in pixel $TOK_SIZES; do # pixel B, and latent B on each tokenizer size's study tokenizer
+# latent B on a tokenizer larger than DiTo-$TOK_TUNE_SIZE only if that tokenizer pays off at the largest grid width (S): its S-width latent
+# cell's predicted converged guided FID beats DiTo-$TOK_TUNE_SIZE's by more than B_TOK_GAIN (3%; matched cells differed by ~1% at W192 and
+# W256). Otherwise latent B on it would cost ~a day (its 50-step DiTo decoder makes every eval slow) to re-measure a null effect.
+B_TOKS=$TOK_TUNE_SIZE
+for z in $TOK_SIZES; do
+    [ $z = $TOK_TUNE_SIZE ] && continue
+    if python -c "
+import sys, predict_fid
+st, cap, gain = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+f = lambda i: predict_fid.predict(predict_fid.history(f'{st}/runs/{i}', 'val/guided_fid'), cap, predict_fid.floor_of(f'{st}/runs/{i}'))
+big, base = f(sys.argv[4]), f(sys.argv[5])
+print(f'>>> latent B on DiTo-{sys.argv[6]}? its S-width cell predicts {big:.2f} vs {base:.2f} on DiTo-{sys.argv[7]} ({big / base - 1:+.1%}; needs < -{gain:.0%})')
+sys.exit(0 if big < base * (1 - gain) else 1)" "$STUDY" "$CAP" "${B_TOK_GAIN:-0.03}" m_${z}_w384_frac1 m_${TOK_TUNE_SIZE}_w384_frac1 $z $TOK_TUNE_SIZE; then
+        B_TOKS="$B_TOKS $z"
+    else
+        echo ">>> skipping latent B on DiTo-$z: no gain over DiTo-$TOK_TUNE_SIZE at S width"
+    fi
+done
+echo "$B_TOKS" > "$D/b_tokenizers.txt"
+for sys_ in pixel $B_TOKS; do # pixel B, and latent B on each tokenizer that pays off
     if [ $sys_ = pixel ]; then fam=pixel; tok=-; extra=""; else fam=latent; tok=$(tok_last $sys_ 1); extra="--vae=dito:$tok"; fi
     id=b_${sys_}
     train_gen $id $fam $(gen_width $fam 768) $(length_flags 1) $(recipe $fam 1 768) $extra || continue
@@ -695,7 +714,7 @@ for sys_, fam in [('pixel', 'pixel')] + [(z, 'latent-' + z) for z in sys.argv[2]
 json.dump(out, open(study + '/b_validation.json', 'w'), indent=1)
 for fam, r in out.items():
     print(f'>>> B {fam}: FID-50K {r[\"fid50k\"]} | guided curve, forecast / measured: ' + ', '.join(f\"{a['forecast']:.1f}/{a['measured']:.1f}\" for a in r['curve'][-4:]))
-" "$STUDY" "$TOK_SIZES"
+" "$STUDY" "$B_TOKS"
 step study_frontier_full_b python frontier.py --study=$STUDY
 echo "=== full-data study done: $STUDY/frontier.json, frontier.png, b_validation.json"
 
@@ -722,8 +741,9 @@ step study_frontier_all python frontier.py --study=$STUDY
 
 # ---- 8. seeds for the most consequential comparison -----------------------------------------------------------------------------
 if [ "$RUN_SEEDS" = 1 ]; then
-    need b_pixel_50k $(for z in $TOK_SIZES; do echo b_${z}_50k; done)
-    LB=$(for z in $TOK_SIZES; do echo "$(eval_fid "$(rdir b_$z)/eval_50k") $z"; done | sort -g | head -1 | cut -d' ' -f2) # the best latent B
+    B_TOKS=$(cat "$D/b_tokenizers.txt")
+    need b_pixel_50k $(for z in $B_TOKS; do echo b_${z}_50k; done)
+    LB=$(for z in $B_TOKS; do echo "$(eval_fid "$(rdir b_$z)/eval_50k") $z"; done | sort -g | head -1 | cut -d' ' -f2) # the best latent B
     echo ">>> seeds: pixel B vs latent B (DiTo-$LB tokenizer)"
     for seed in 1 2; do
         train_gen b_pixel_seed$seed pixel $(gen_width pixel 768) $(length_flags 1) $(recipe pixel 1 768) --seed=$seed && fid50k b_pixel_seed$seed pixel
