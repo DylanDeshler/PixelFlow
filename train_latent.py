@@ -162,6 +162,8 @@ fid_cfg = 1.0
 fd_dino = False # also FD-DINOv2 of the eval samples ('val/fd_dino'), as train_jit.py
 eval_cfgs = '' # with init_from='resume': score the checkpoint at these CFG scales (comma list, FID-10k each, EMA1 weights), then exit
 eval_ckpt = '' # with eval_cfgs: score this kept ckpt_{iter}.pt instead of ckpt.pt
+phema_every_epochs = 1 # post-hoc EMA snapshot interval (snapshots are also saved at every eval, the final step and budget steps:
+                       # the study's reconstructions are of the tracked sigma_rel at those steps, so a sparser interval loses nothing)
 eval_phema = 0.0 # with eval_cfgs: score the post-hoc EMA with this sigma_rel, rebuilt from the snapshots at step eval_at (<= that step only)
 eval_at = -1 # the step for eval_phema (-1: the latest snapshot step)
 cfg_search = 0 # with --init_from=resume: a fixed budget of guidance scales instead of eval_cfgs (jit_common.cfg_search, as eval_jit.py)
@@ -216,7 +218,7 @@ if not out_dir: # pixel runs' naming (jit_common's short tokens); size in the mo
     changed = [_name_token(k, v) for k, v in config.items()
                if k not in tuple(ARCH) + ('vae', 'data_dir', 'latent_dir', 'runs_root', 'out_dir', 'init_from', 'recipe', 'epochs', 'eval_every_epochs',
                             'save_every_epochs', 'log_interval', 'device', 'dtype', 'compile', 'decode', 'attn_res_chunk', 'gen_batch_size',
-                            'fid_num_images', 'fid_cfg', 'fd_dino', 'eval_cfgs', 'eval_ckpt', 'eval_phema', 'eval_at', 'cfg_search', 'cfg_search_start', 'mup_base_width', 'eval_final_images', 'eval_out_dir', 'keep_ckpt_every_epochs', 'gradient_accumulation_steps', 'max_updates', 'budget_pflops', 'budget_keep', 'phema_stds', 'phema_dtype', 'keep_ckpt_at_eval', 'converge_tol', 'converge_window', 'converge_patience', 'converge_min_epochs', 'guided_eval', 'guided_eval_images', 'guided_eval_std', 'settle_target_epochs', 'settle_tol', 'settle_patience', 'settle_min_epochs', 'settle_max_epochs', 'settle_kill', 'fid_interval_min', 'fid_interval_max', 'num_sampling_steps', 'probe_blocks',
+                            'fid_num_images', 'fid_cfg', 'fd_dino', 'eval_cfgs', 'eval_ckpt', 'eval_phema', 'eval_at', 'cfg_search', 'cfg_search_start', 'mup_base_width', 'eval_final_images', 'eval_out_dir', 'keep_ckpt_every_epochs', 'gradient_accumulation_steps', 'max_updates', 'budget_pflops', 'budget_keep', 'phema_stds', 'phema_dtype', 'phema_every_epochs', 'keep_ckpt_at_eval', 'converge_tol', 'converge_window', 'converge_patience', 'converge_min_epochs', 'guided_eval', 'guided_eval_images', 'guided_eval_std', 'settle_target_epochs', 'settle_tol', 'settle_patience', 'settle_min_epochs', 'settle_max_epochs', 'settle_kill', 'fid_interval_min', 'fid_interval_max', 'num_sampling_steps', 'probe_blocks',
                             'probe_ts', 'probe_train_images', 'probe_val_images', 'eval_loss_images', 'seed') # (evaluation / system settings)
                and v != dict(_defaults, **RECIPES[recipe])[k]] # settings that differ from the recipe's (or the script's) values
     out_dir = os.path.join(runs_root, dataset, model_dir, '_'.join([recipe] + changed))
@@ -780,7 +782,7 @@ while True:
                     json.dump({'iter': iter_num, 'epoch': iter_num / iters_per_epoch, 'detail': _detail, 'tol': converge_tol,
                                'window': converge_window, 'patience': converge_patience}, _f, indent=1)
         t_last = time.time()
-    if phema is not None and iter_num > 0 and (iter_num % iters_per_epoch == 0 or iter_num == max_iters or iter_num in keep_at or iter_num % eval_iters == 0):
+    if phema is not None and iter_num > 0 and (iter_num % max(1, phema_every_epochs * iters_per_epoch) == 0 or iter_num == max_iters or iter_num in keep_at or iter_num % eval_iters == 0):
         save_phema_snapshots()
     if iter_num > 0 and (iter_num % save_iters == 0 or iter_num == max_iters or iter_num in keep_at or iter_num % eval_iters == 0):
         save_checkpoint()

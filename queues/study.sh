@@ -67,7 +67,7 @@ DATA=${JIT_DATA_ROOT:-/data}/in1k_128
 STUDY=${STUDY:-runs/study}
 TOK_TUNE_SIZE=${TOK_TUNE_SIZE:-S} # tokenizer hyperparameters are tuned at this size (tune small) ...
 TOK_SIZES=${TOK_SIZES:-S B}       # ... and used at every size of the tokenizer axis (use big): the frontier's tokenizer term
-RUN_SEEDS=${RUN_SEEDS:-1}
+RUN_SEEDS=${RUN_SEEDS:-0} # extra seeds for B (doubles B's cost): off (user, 2026-12-09)
 RUN_L=${RUN_L:-0}
 RUN_ANCHOR=${RUN_ANCHOR:-0} # the MAR KL-16 anchor (D9b), set aside for now
 FRACS="1 0.5 0.25 0.125"
@@ -81,7 +81,7 @@ TOK_TARGET=100000 # tokenizer updates at which predicted rFID is compared and se
 TOK_MIN=18750 # every tokenizer trains until its predicted rFID at TOK_TARGET settles: at least TOK_MIN updates, at most TOK_MAX
 TOK_MAX=75000
 TOK_EVERY=6250 # in-loop rFID-2K every this many updates (prediction floor: real FID-2K, as the generators' guided FID-2K)
-EVAL="--phema_stds=0.02,0.05,0.10 --phema_dtype=bfloat16 --fid_num_images=10000 --guided_eval=True --converge_tol=0.02 --converge_patience=2 --warmup_updates=500" # (convergence stop: on the in-loop guided FID curve)
+EVAL="--phema_stds=0.02,0.05,0.10 --phema_dtype=bfloat16 --phema_every_epochs=5 --fid_num_images=10000 --guided_eval=True --converge_tol=0.02 --converge_patience=2 --warmup_updates=500" # (convergence stop: on the in-loop guided FID curve)
 PIX_BASE="config/jit_in1k_128.py --optimizer_type=muon --data_dir=$DATA $EVAL --diag=False --trend_plots=False --progress_gif=False --mup_base_width=192" # (the diagnostic suite does not feed the study)
 LAT_BASE="--data_dir=$DATA --recipe=sit --optimizer_type=muon --patch_size=2 $EVAL --mup_base_width=192 --fid_num_images=2000 --probe_blocks=" # SiT / DiT objective (v, uniform t), Muon
 # (latent in-loop evals: every image is decoded by DiTo's 50-step UNet, ~5 TFLOPs each, so the unguided FID is 2K and the probe
@@ -97,6 +97,11 @@ step() { # step name command...: skipped if done; output to its log and the scre
     local name=$1; shift
     local log="runs/queue_logs/$name.log" done="runs/queue_logs/$name.done"
     if [ -e "$done" ]; then echo "skip $name (done)"; return; fi
+    # disk guard: a checkpoint write that fails half way corrupts the resume point; stop cleanly instead (nothing is deleted)
+    local free_gb; free_gb=$(df -Pk . | awk 'NR == 2 {print int($4 / 1048576)}')
+    if [ -n "$free_gb" ] && [ "$free_gb" -lt "${MIN_FREE_GB:-25}" ]; then
+        echo "=== only ${free_gb} GB free (< MIN_FREE_GB=${MIN_FREE_GB:-25}): stopping before $name; free space, then rerun to continue"; exit 1
+    fi
     local extra=() mode=">"
     case "$2" in train_jit.py|train_latent.py|train_dito.py)
         if [ -e "$log" ]; then
