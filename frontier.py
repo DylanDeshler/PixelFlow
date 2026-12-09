@@ -13,7 +13,8 @@ Models (log-FID least squares, positive coefficients):
   tokenizer law, from every study tokenizer's in-loop rFID curve on full data:  r(P, U) = r0 + p P^-pi + q U^-kappa
       P = decoder (UNet) parameters (the encoder is the paper's f8c4 at every size), U = updates at batch 64
   pixel:   F(N, T, D)    = E + A N^-a + B T^-b + G D^-g
-  latent:  F(N, T, D, r) = E + c r + A N^-a + B T^-b + G D^-g      r = the tokenizer's rFID-2K at the checkpoint used
+  latent:  F(N, T, D, r) = E + c max(0, r - r0) + A N^-a + B T^-b + G D^-g    r = the tokenizer's rFID-2K at the checkpoint used
+      (a hinge: no gain from a tokenizer better than the knee r0, a cost past it; E >= the in-loop FID's floor)
 Frontier at data size D and total budget C (tokenizer training + dataset encoding + generator training): pixel's envelope is
 its best width; latent's is the best (tokenizer size, tokenizer updates, generator width) with the rest of C on the generator,
 r from the law. Tokenizer sizes: the measured ones plus L and XL (the paper's UNet widths; params and UNet FLOPs ~ channels^2,
@@ -137,12 +138,15 @@ SINGLE_D = len({p['D'] for p in points}) == 1
 R_MAX = max((p['r'] for p in points if p['family'] == 'latent'), default=None) # the measured rFID range's upper end
 print(f"  floor (in-loop FID of real held-out images) {FLOOR:.2f}" + ("; one data size: no data term" if SINGLE_D else ''))
 
+def hinge(x, s=0.5): # smooth max(0, x)
+    return s * np.logaddexp(0.0, x / s)
+
 def predict(theta, N, T, D, r=None):
     th = np.exp(theta)
     dterm = 0.0 if SINGLE_D else 1.0
-    if len(th) == 8: # latent: E, c, A, a, B, b, G, g
-        E, c, A, a, B, b, G, g = th
-        return FLOOR + E + c * r + A * N ** -a + B * T ** -b + dterm * G * D ** -g
+    if len(th) == 9: # latent: E, c, r0, A, a, B, b, G, g -- the tokenizer term is a hinge c max(0, r - r0): flat while the tokenizer
+        E, c, r0, A, a, B, b, G, g = th #  is good enough for the generator (rFID below the knee r0), rising past it
+        return FLOOR + E + c * hinge(r - r0) + A * N ** -a + B * T ** -b + dterm * G * D ** -g
     E, A, a, B, b, G, g = th
     return FLOOR + E + A * N ** -a + B * T ** -b + dterm * G * D ** -g
 
@@ -163,7 +167,9 @@ def fit(pts, inits=None):
     r = np.array([p['r'] for p in pts], float) if lat else None
     y = np.log([p['fid'] for p in pts])
     base = ([1.0, 5, -1.0, 8, -1.0, 5, -1.0], [2.0, 8, -1.5, 10, -1.2, 8, -1.5], [0.5, 3, -0.7, 6, -0.7, 3, -0.7])
-    inits = inits or ([[b[0], -1.0] + b[1:] for b in base] if lat else base)
+    if lat: # knee initialised across the measured rFID range
+        inits = inits or [[b[0], -1.0, float(np.log(k))] + b[1:] for b in base for k in np.percentile(r, [25, 50, 75])]
+    inits = inits or base
     return _lsq(lambda th: np.log(np.maximum(predict(th, N, T, D, r), 1e-6)) - y, inits)
 
 
@@ -194,7 +200,7 @@ for fam in families:
     fits[fam] = th
     v = np.exp(th)
     if fam == 'latent':
-        print(f"  latent: F = {FLOOR + v[0]:.2f} + {v[1]:.3f} r + {v[2]:.3g} N^-{v[3]:.3f} + {v[4]:.3g} T^-{v[5]:.3f} + {v[6]:.3g} D^-{v[7]:.3f}   (rms log err {rms:.3f}, {len(pts)} points)")
+        print(f"  latent: F = {FLOOR + v[0]:.2f} + {v[1]:.3f} max(0, r - {v[2]:.1f}) + {v[3]:.3g} N^-{v[4]:.3f} + {v[5]:.3g} T^-{v[6]:.3f} + {v[7]:.3g} D^-{v[8]:.3f}   (rms log err {rms:.3f}, {len(pts)} points)")
     else:
         print(f"  pixel:  F = {FLOOR + v[0]:.2f} + {v[1]:.3g} N^-{v[2]:.3f} + {v[3]:.3g} T^-{v[4]:.3f} + {v[5]:.3g} D^-{v[6]:.3f}   (rms log err {rms:.3f}, {len(pts)} points)")
 tp = tok_points()
@@ -302,7 +308,7 @@ def break_even_share(fs, tth, D, C):
 
 def limits(fs, tth, D):
     v = np.exp(fs['pixel']); w = np.exp(fs['latent']); dterm = 0.0 if SINGLE_D else 1.0
-    return float(FLOOR + v[0] + dterm * v[5] * D ** -v[6]), float(FLOOR + w[0] + w[1] * np.exp(tth[0]) + dterm * w[6] * D ** -w[7])
+    return float(FLOOR + v[0] + dterm * v[5] * D ** -v[6]), float(FLOOR + w[0] + w[1] * hinge(np.exp(tth[0]) - w[2]) + dterm * w[7] * D ** -w[8])
 
 
 out = {'fits': {f: np.exp(th).tolist() for f, th in fits.items()}, 'tokenizer_law': np.exp(tok_th).tolist() if tok_th is not None else None,
