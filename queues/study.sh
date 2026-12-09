@@ -43,7 +43,8 @@
 #       6.25k), stopped early once 10% worse than the best so far. Used unchanged at every tokenizer size (tune small, use big)
 #   Tokenizer axis: DiTo-S (D7's winner) and DiTo-B at that lr, each trained until its prediction settles; their rFID curves fit
 #       the tokenizer law r(size, updates). Link runs (W192 latent) fit how generation follows rFID, chosen sequentially
-#       (link_plan.py): each size's last checkpoint (free: tuned run / grid cell), then 1-2 checkpoints in the widest rFID gap
+#       (link_plan.py): each size's last checkpoint (free: tuned run / grid cell), then 1-2 checkpoints in the widest rFID gap;
+#       then a cheap-end bisection over DiTo-S's earlier checkpoints for the cheapest within 3% of its last (is it over-trained?)
 #   D8  latent lr (W192, full data, DiTo-S): from 2e-4 (SiT / DiTo's AdamW 1e-4 at batch 256, sqrt batch scaling; Muon), 4
 #   D9  latent weight decay: 2 candidates
 #   D9b anchor (off by default, RUN_ANCHOR=1; after the tokenizer axis): the W192 latent generator on MAR's KL-16, vs DiTo at equal rFID
@@ -620,7 +621,23 @@ while true; do
     echo latent > "$STUDY/args/$id.fam"
     final_done "$id" || grid_cell $id latent 1 $(gen_width latent 192) $(recipe latent 1 192) --vae=dito:$ck || exit 1
 done
-for id in $(echo "$LINK_ENDS" | tr ',' ' ') $(cat "$D/link_probes.txt"); do # into the frontier's manifest
+# cheap end: is DiTo-$TOK_TUNE_SIZE more converged than this FID scale needs? Bisection over its kept checkpoints below the last for the
+# cheapest whose W192 latent run stays within LINK_CHEAP_TOL (3%) of the tuned run on its last checkpoint (predicted converged guided
+# FID, same epoch horizon); at most LINK_CHEAP_MAX (3) runs. They are link runs too: the frontier's rFID term is then fitted over the
+# wider range, and its allocation can choose an earlier, cheaper tokenizer where that pays.
+touch "$D/link_cheap.txt"
+while true; do
+    ck=$(python link_plan.py cheap --study=$STUDY --cap=$CAP --tokenizer="$(rdir "$(tok_id $TOK_TUNE_SIZE 1 $TOK_LR)")" --base=$LW \
+         --probes="$(paste -sd, "$D/link_cheap.txt")" --tol=${LINK_CHEAP_TOL:-0.03} --max=${LINK_CHEAP_MAX:-3}) || exit 1
+    [ "$ck" = done ] && break
+    id=p_$(basename "$(dirname "$ck")")_$(basename "$ck" .pt | sed 's/ckpt_//')
+    grep -qx "$id" "$D/link_cheap.txt" || echo "$id" >> "$D/link_cheap.txt"
+    mkdir -p "$(rdir "$id")"; echo "{\"ckpt\": \"$ck\"}" > "$(rdir "$id")/proposal.json"
+    latents "$ck"
+    echo latent > "$STUDY/args/$id.fam"
+    final_done "$id" || grid_cell $id latent 1 $(gen_width latent 192) $(recipe latent 1 192) --vae=dito:$ck || exit 1
+done
+for id in $(echo "$LINK_ENDS" | tr ',' ' ') $(cat "$D/link_probes.txt") $(cat "$D/link_cheap.txt"); do # into the frontier's manifest
     final_done "$id" && manifest "$id" latent 192 1 "$(python -c "import json, sys; print(json.load(open(sys.argv[1]))['resolved']['vae'].replace('dito:', ''))" "$(rdir "$id")/config.json")"
 done
 

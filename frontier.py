@@ -54,6 +54,8 @@ parser.add_argument('--grid', type=int, default=60, help='budgets on the log gri
 parser.add_argument('--extrap', type=float, default=1000, help='crossover search up to this multiple of the largest measured budget')
 parser.add_argument('--bootstrap', type=int, default=200, help='bootstrap refits for the crossover uncertainty')
 parser.add_argument('--measured_tokenizers', action='store_true', help='allocate over the measured tokenizer sizes only')
+parser.add_argument('--latent_shift', type=float, default=0.0, help='added to every latent in-loop FID (sensitivity: the 2K-vs-10K family offset difference)')
+parser.add_argument('--floor', type=float, default=-1, help="the in-loop FID's floor (real held-out images at its sample count); -1 = from the runs' data dir")
 args = parser.parse_args()
 
 TOK_BATCH = 64
@@ -109,6 +111,7 @@ for line in open(os.path.join(args.study, 'manifest.jsonl')):
     run = dict(m, family=fam, fwd_gflops=fwd, batch=batch, offset_pflops=offset, params=N, train_images=D, hours=hours, points=[],
                tok_size=tok['size'] if tok else None, tok_updates=tu, r=r)
     for e, fid in predict_fid.history(m['run'], 'val/guided_fid'):
+        fid = fid + (args.latent_shift if fam == 'latent' else 0.0)
         it = int(round(e * predict_fid.FULL_TRAIN / batch))
         p = dict(run=m['id'], family=fam, width=m['width'], data_frac=m['data_frac'], N=N, T=it * batch, D=D, it=it, r=r,
                  gen_pflops=it * batch * 3 * fwd / 1e6, C=offset + it * batch * 3 * fwd / 1e6, fid=fid)
@@ -127,13 +130,21 @@ print(f"{len(runs)} runs, {len(points)} guided anchor points; families {families
 
 
 # ---- model fits ---------------------------------------------------------------------------------------------------------------
+# The irreducible part is at least the in-loop FID's floor (real held-out images at the same sample count: no generator can score
+# below it), so E = FLOOR + exp(e). With one data size the data term is not identified (it would only trade off against E): dropped.
+FLOOR = args.floor if args.floor >= 0 else predict_fid.floor_of(runs[0]['run'])
+SINGLE_D = len({p['D'] for p in points}) == 1
+R_MAX = max((p['r'] for p in points if p['family'] == 'latent'), default=None) # the measured rFID range's upper end
+print(f"  floor (in-loop FID of real held-out images) {FLOOR:.2f}" + ("; one data size: no data term" if SINGLE_D else ''))
+
 def predict(theta, N, T, D, r=None):
     th = np.exp(theta)
+    dterm = 0.0 if SINGLE_D else 1.0
     if len(th) == 8: # latent: E, c, A, a, B, b, G, g
         E, c, A, a, B, b, G, g = th
-        return E + c * r + A * N ** -a + B * T ** -b + G * D ** -g
+        return FLOOR + E + c * r + A * N ** -a + B * T ** -b + dterm * G * D ** -g
     E, A, a, B, b, G, g = th
-    return E + A * N ** -a + B * T ** -b + G * D ** -g
+    return FLOOR + E + A * N ** -a + B * T ** -b + dterm * G * D ** -g
 
 
 def _lsq(resid, inits):
@@ -183,9 +194,9 @@ for fam in families:
     fits[fam] = th
     v = np.exp(th)
     if fam == 'latent':
-        print(f"  latent: F = {v[0]:.2f} + {v[1]:.3f} r + {v[2]:.3g} N^-{v[3]:.3f} + {v[4]:.3g} T^-{v[5]:.3f} + {v[6]:.3g} D^-{v[7]:.3f}   (rms log err {rms:.3f}, {len(pts)} points)")
+        print(f"  latent: F = {FLOOR + v[0]:.2f} + {v[1]:.3f} r + {v[2]:.3g} N^-{v[3]:.3f} + {v[4]:.3g} T^-{v[5]:.3f} + {v[6]:.3g} D^-{v[7]:.3f}   (rms log err {rms:.3f}, {len(pts)} points)")
     else:
-        print(f"  pixel:  F = {v[0]:.2f} + {v[1]:.3g} N^-{v[2]:.3f} + {v[3]:.3g} T^-{v[4]:.3f} + {v[5]:.3g} D^-{v[6]:.3f}   (rms log err {rms:.3f}, {len(pts)} points)")
+        print(f"  pixel:  F = {FLOOR + v[0]:.2f} + {v[1]:.3g} N^-{v[2]:.3f} + {v[3]:.3g} T^-{v[4]:.3f} + {v[5]:.3g} D^-{v[6]:.3f}   (rms log err {rms:.3f}, {len(pts)} points)")
 tp = tok_points()
 tok_th = None
 if len(tp) >= 5:
@@ -248,6 +259,8 @@ def env_latent(th, tth, D, C, share=1.0, sizes=None):
         if not ok.any():
             continue
         r = tok_law(tth, P, U_GRID)[:, None] * np.ones_like(T)
+        if R_MAX is not None: # within the measured rFID range only (the rFID term is fitted there; worse tokenizers are extrapolation)
+            ok &= r <= R_MAX * 1.001
         f = np.where(ok, predict(th, N[None, :] * np.ones_like(T), np.maximum(T, 1.0), D, r), np.inf)
         i, j = np.unravel_index(int(np.argmin(f)), f.shape)
         if np.isfinite(f[i, j]) and (best is None or f[i, j] < best[0]):
@@ -288,8 +301,8 @@ def break_even_share(fs, tth, D, C):
 
 
 def limits(fs, tth, D):
-    v = np.exp(fs['pixel']); w = np.exp(fs['latent'])
-    return float(v[0] + v[5] * D ** -v[6]), float(w[0] + w[1] * np.exp(tth[0]) + w[6] * D ** -w[7])
+    v = np.exp(fs['pixel']); w = np.exp(fs['latent']); dterm = 0.0 if SINGLE_D else 1.0
+    return float(FLOOR + v[0] + dterm * v[5] * D ** -v[6]), float(FLOOR + w[0] + w[1] * np.exp(tth[0]) + dterm * w[6] * D ** -w[7])
 
 
 out = {'fits': {f: np.exp(th).tolist() for f, th in fits.items()}, 'tokenizer_law': np.exp(tok_th).tolist() if tok_th is not None else None,
@@ -393,7 +406,8 @@ if ready:
               + (f"{mtrend:+.3f} (measured, {len(mgap)} points)" if mtrend is not None else 'n/a (measured)') + "; negative = latent gaining")
         fmt = lambda xx: ', '.join(f"{x['C']:,.0f} PF -> {x['to']}" + (' (extrapolated)' if x['extrapolated'] else '') for x in xx) or f"none up to {grid[-1]:,.0f} PF"
         print(f"    crossovers: {fmt(xs)}" + ('' if args.measured_tokenizers else f"  |  measured tokenizer sizes only: {fmt(xm)}"))
-        print(f"    infinite-compute limits at this data size: pixel {lp:.2f}, latent {ll:.2f} -> {'latent' if ll < lp else 'pixel'} ahead in the limit"
+        print(f"    infinite-compute limits at this data size: pixel {lp:.2f}, latent {ll:.2f} -> "
+              + ('the same (within 1%: both at or near the floor)' if abs(ll / lp - 1) < 0.01 else f"{'latent' if ll < lp else 'pixel'} ahead in the limit")
               + ('; pixel ahead at every budget searched and in the limit: no crossover under the fitted laws'
                  if not xs and ll >= lp and all(v is None or v > 0 for v in g) else ''))
         def _sh(v):
@@ -600,7 +614,7 @@ try:
             sec = a.secondary_yaxis('right', functions=(lambda x: 1 / np.maximum(x, 1e-3), lambda y: 1 / np.maximum(y, 1e-3)))
             sec.set_ticks([1, 2, 4, 10]); sec.set_ylabel('models sharing the tokenizer', color=ps.INK_2, fontsize=8)
             ps.style_axis(a, 'total training compute (PFLOPs)', 'tokenizer share chargeable',
-                          f"data {float(frac):g}: latent matches pixel if at most this share is charged (0 = never)")
+                          f"data {float(frac):g}: break-even tokenizer share (0 = never)")
             a.legend(fontsize=7, frameon=False, labelcolor=ps.INK_2)
         fig.tight_layout()
         fig.savefig(os.path.join(args.study, 'crossover.png'), dpi=130, facecolor=ps.SURFACE)
