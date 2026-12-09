@@ -567,19 +567,34 @@ try:
     mk = {'pixel': ps.MARKERS[0], 'latent': ps.MARKERS[1]}
     fr = list(out['frontier'])
     if fr:
-        fig, axes = plt.subplots(1, len(fr), figsize=(5.6 * len(fr), 4.4), facecolor=ps.SURFACE, squeeze=False)
+        fig, axes = plt.subplots(1, len(fr), figsize=(7.5 * len(fr), 5.4), facecolor=ps.SURFACE, squeeze=False)
+        # measured points: marker = model width (the same for both families), shade = width within a family (light -> dark:
+        # pixel blues, latent oranges), fill = tokenizer (latent: filled = the tuned size, hollow = larger tokenizers)
+        import matplotlib.cm as cm
+        wnames = {192: 'W192', 256: 'W256', 384: 'S', 512: 'W512', 768: 'B', 1024: 'L'}
+        all_w = sorted({p['width'] for p in points})
+        w_mark = {w: ps.MARKERS[i % len(ps.MARKERS)] for i, w in enumerate(all_w)}
+        ramp = {'pixel': cm.Blues, 'latent': cm.Oranges}
+        tok_of = {r_['id']: r_['tok_size'] for r_ in runs}
+        small_tok = min((t for t in tok_of.values() if t), key=lambda z: UNET_C0.get(z, 0), default=None)
         for a, frac in zip(axes[0], fr):
             for fam in ('pixel', 'latent'):
                 pts = [p for p in points if p['family'] == fam and str(p['data_frac']) == frac]
-                if pts:
-                    a.plot([p['C'] for p in pts], [p['fid'] for p in pts], ls='none', marker=mk[fam], ms=5, color=col[fam], mec=ps.SURFACE,
-                           mew=1.2, alpha=0.8, label=f'{fam} (measured)')
+                ws = sorted({p['width'] for p in pts})
+                for k, w in enumerate(ws):
+                    shade = ramp[fam](0.45 + 0.5 * k / max(1, len(ws) - 1))
+                    for tz in sorted({tok_of.get(p['run']) for p in pts if p['width'] == w}, key=lambda z: (z is None, str(z))):
+                        sel = [p for p in pts if p['width'] == w and tok_of.get(p['run']) == tz]
+                        hollow = fam == 'latent' and tz is not None and tz != small_tok
+                        a.plot([p['C'] for p in sel], [p['fid'] for p in sel], ls='none', marker=w_mark[w], ms=5.5, mew=1.2,
+                               color=shade, mfc='none' if hollow else shade, mec=shade if hollow else ps.SURFACE, alpha=0.9,
+                               label=f"{fam} {wnames.get(w, f'W{w}')}" + (f' (DiTo-{tz})' if fam == 'latent' and tz else ''))
                 cur = [(r_['C'], r_[fam]['fid']) for r_ in out['frontier'][frac]['allocation'] if r_[fam]]
                 if cur:
                     a.plot(*zip(*cur), color=col[fam], lw=2, label=f'{fam} envelope (fit)')
             a.set_xscale('log'); a.set_yscale('log')
             ps.style_axis(a, 'total training compute (PFLOPs: tokenizer + encoding + generator)', 'guided FID-2K', f"data {float(frac):g}")
-            a.legend(fontsize=7, frameon=False, labelcolor=ps.INK_2)
+            a.legend(fontsize=6.5, frameon=False, labelcolor=ps.INK_2, ncol=2)
         fig.tight_layout()
         fig.savefig(os.path.join(args.study, 'frontier.png'), dpi=130, facecolor=ps.SURFACE)
     if out['crossover']:
