@@ -692,6 +692,29 @@ if [ ! -e "$STUDY/predictions_w768.json" ]; then
 fi
 sha256sum -c <(echo "$(cat "$STUDY/predictions_w768.json.sha256")  $STUDY/predictions_w768.json") >/dev/null 2>&1 \
     || { echo "=== predictions_w768.json changed after freezing: stopping"; exit 1; }
+# matched-compute FID-10K check, pixel B vs pixel S (before pixel B finishes): pixel B's in-loop guided FID-2K flattened at ~26.6 from
+# epoch 20 while its unguided FID and held-out loss kept improving well past S's. The final-eval protocol (6-scale CFG search from 3,
+# best post-hoc EMA, fresh 10K samples) on kept checkpoints at equal training compute (B ~45.6 PF / epoch, S ~11.7): B epoch 10 vs
+# S 40, 20 vs 80, 25 vs 100 (S's final). Tells whether the 2K guided ceiling is the metric or the models.
+if [ -e "$(rdir b_pixel)/ckpt_31275.pt" ]; then
+    for pair in 10:40 20:80 25:100; do
+        be=${pair%%:*}; se=${pair##*:}
+        final_eval b_pixel pixel $(( be / 5 * 6255 )) chk$be || exit 1
+        [ "$se" = 100 ] || { final_eval $SW pixel $(( se / 5 * 6255 )) chk$se || exit 1; }
+    done
+    [ -e "$D/b_vs_s_10k.txt" ] || python -c "
+import sys
+print('>>> matched-compute FID-10K, pixel B vs pixel S (final-eval protocol):')
+rows = [l.split() for l in sys.stdin if l.strip()]
+for be, fb, se, fs in rows:
+    print(f'    B epoch {be:>3} ({float(be) * 45.6:5.0f} PF): {float(fb):6.2f}   |   S epoch {se:>3} ({float(se) * 11.72:5.0f} PF): {float(fs):6.2f}   ({float(fb) / float(fs) - 1:+.1%})')
+" <<< "$(for pair in 10:40 20:80 25:100; do be=${pair%%:*}; se=${pair##*:}
+          echo "$be $(eval_fid "$(rdir b_pixel)/eval_chk$be") $se $(eval_fid "$(rdir $SW)/eval_$([ "$se" = 100 ] && echo final || echo chk$se)")"; done)" \
+        | tee "$D/b_vs_s_10k.txt"
+else
+    echo "=== matched-compute check: pixel B has no epoch-25 checkpoint yet; it runs at the next restart once B has one"
+fi
+
 # latent B on a tokenizer larger than DiTo-$TOK_TUNE_SIZE only if that tokenizer pays off at the largest grid width (S): its S-width latent
 # cell's predicted converged guided FID beats DiTo-$TOK_TUNE_SIZE's by more than B_TOK_GAIN (3%; matched cells differed by ~1% at W192 and
 # W256). Otherwise latent B on it would cost ~a day (its 50-step DiTo decoder makes every eval slow) to re-measure a null effect.
@@ -714,7 +737,15 @@ echo "$B_TOKS" > "$D/b_tokenizers.txt"
 for sys_ in pixel $B_TOKS; do # pixel B, and latent B on each tokenizer that pays off
     if [ $sys_ = pixel ]; then fam=pixel; tok=-; extra=""; else fam=latent; tok=$(tok_last $sys_ 1); extra="--vae=dito:$tok"; fi
     id=b_${sys_}
-    train_gen $id $fam $(gen_width $fam 768) $(length_flags 1) $(recipe $fam 1 768) $extra || continue
+    # B runs validate the frozen forecast over its whole curve: no convergence stop (the in-loop guided FID-2K flattens for strong
+    # pixel models while unguided FID and held-out loss keep improving: pixel B, epochs 20-30). A B run that stopped early under the
+    # old rule resumes to the full length; its final evaluation is then redone at the new end (final_eval keys on the last step).
+    train_gen $id $fam $(gen_width $fam 768) $(length_flags 1) $(recipe $fam 1 768) $extra --converge_tol=0 || continue
+    if [ -e "$(rdir "$id")/converged.json" ]; then
+        if [ "$fam" = pixel ]; then step "${id}_full" python train_jit.py $PIX_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$(rdir "$id")" --init_from=resume
+        else step "${id}_full" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$(rdir "$id")" --init_from=resume; fi
+        done_ok "${id}_full" && final_eval "$id" "$fam" || continue
+    fi
     fid50k $id $fam
     final_done "$id" && manifest "$id" $fam 768 1 "$tok"
 done
