@@ -715,6 +715,42 @@ else
     echo "=== matched-compute check: pixel B has no epoch-25 checkpoint yet; it runs at the next restart once B has one"
 fi
 
+# evaluation-protocol diagnostics (before pixel B resumes): both pixel models plateau at ~13 FID-10K guided, while pixel B's unguided
+# FID and held-out loss keep improving. Suspects, all at evaluation time: the CFG scale chosen on 2K samples (B 9, S 5.8; JiT ~3), the
+# post-hoc EMA (both finals chose 0.02, the shortest tracked), 50 sampler steps. For pixel B (its epoch-35 stop) and pixel S (epoch 100),
+# fresh 10K samples (seed 1): CFG 3 / 4 / 6 / 9 at EMA 0.02; then at the best of those, EMA 0.01 and the raw weights; 100 Heun steps.
+diag_eval() { # id ckpt-iter: the diagnostic set for one checkpoint -> {run}/eval_diag_*
+    local id=$1 it=$2 dir; dir=$(rdir "$1")
+    eval_one "diag_${id}_cfg" "$id" pixel "$it" 0.02 10000 10000 "$dir/eval_diag_cfg" "--cfgs=3.0,4.0,6.0,9.0 --seed=1 --plot=False" || return 1
+    local c; c=$(python -c "
+import glob, json, sys
+r = json.load(open(glob.glob(sys.argv[1] + '/eval_*.json')[0])); f = r.get('final') or {}
+fid = {k: (v['fid'] if isinstance(v, dict) else v) for k, v in f.items() if isinstance(v, dict) and 'fid' in v} or r['fid']
+print(min(fid, key=lambda k: fid[k]))" "$dir/eval_diag_cfg") || return 1
+    eval_one "diag_${id}_ema0.01" "$id" pixel "$it" 0.01 10000 10000 "$dir/eval_diag_ema0.01" "--cfgs=$c --seed=1"
+    eval_one "diag_${id}_raw" "$id" pixel "$it" 0 10000 10000 "$dir/eval_diag_raw" "--cfgs=$c --seed=1 --ema=0"
+    eval_one "diag_${id}_steps100" "$id" pixel "$it" 0.02 10000 10000 "$dir/eval_diag_steps100" "--cfgs=$c --seed=1 --num_sampling_steps=100"
+}
+if [ -e "$(rdir b_pixel)/ckpt_43785.pt" ]; then
+    diag_eval b_pixel 43785 || exit 1
+    diag_eval $SW 125100 || exit 1
+    [ -e "$D/pixel_eval_diag.txt" ] || python -c "
+import glob, json, os, sys
+def fids(d):
+    fs = glob.glob(d + '/eval_*.json')
+    if not fs: return {}
+    r = json.load(open(fs[0])); f = r.get('final') or {}
+    return {k: v['fid'] for k, v in f.items() if isinstance(v, dict) and 'fid' in v} or r['fid']
+print('>>> pixel evaluation diagnostics (FID-10K, fresh samples, seed 1):')
+for name, run in (('pixel B, epoch 35', sys.argv[1]), ('pixel S, epoch 100', sys.argv[2])):
+    cfg = fids(run + '/eval_diag_cfg')
+    print(f'  {name}: CFG ' + ', '.join(f'{k}: {float(v):.2f}' for k, v in sorted(cfg.items(), key=lambda t: float(t[0]))) + ' (EMA 0.02)')
+    for tag, lab in (('ema0.01', 'EMA 0.01'), ('raw', 'raw weights'), ('steps100', '100 Heun steps')):
+        v = fids(run + '/eval_diag_' + tag)
+        print(f'      at the best CFG, {lab}: ' + ', '.join(f'{float(x):.2f}' for x in v.values()))
+" "$(rdir b_pixel)" "$(rdir $SW)" | tee "$D/pixel_eval_diag.txt"
+fi
+
 # latent B on a tokenizer larger than DiTo-$TOK_TUNE_SIZE only if that tokenizer pays off at the largest grid width (S): its S-width latent
 # cell's predicted converged guided FID beats DiTo-$TOK_TUNE_SIZE's by more than B_TOK_GAIN (3%; matched cells differed by ~1% at W192 and
 # W256). Otherwise latent B on it would cost ~a day (its 50-step DiTo decoder makes every eval slow) to re-measure a null effect.
