@@ -276,6 +276,8 @@ mup_base_bottleneck = 0 # the base width's bottleneck (0 = this run's: no bottle
 aux_lr_mult = 1.0 # with Muon: the AdamW groups' lr (embeddings incl. the class-prefix table, patch embedding, readout, norms, biases) = lr x this
 lr_schedule = 'constant' # 'constant' or 'cosine'
 min_lr = 0.0
+cooldown_from = -1 # >= 0: from this update on, the lr (all groups) decays linearly to 0 over cooldown_updates (a warmup-stable-decay
+cooldown_updates = 0 # cooldown, e.g. branched from a constant-lr run's checkpoint to test whether its plateau is the lr's noise floor)
 weight_decay = 0.0
 beta1 = 0.9
 beta2 = 0.95
@@ -1037,6 +1039,8 @@ def get_lr(it):
     epoch = it / iters_per_epoch
     if warmup_updates < 0 and epoch < warmup_epochs:
         return lr * epoch / warmup_epochs
+    if cooldown_from >= 0 and it >= cooldown_from:
+        return lr * max(0.0, 1.0 - (it - cooldown_from) / max(1, cooldown_updates))
     if lr_schedule == 'constant':
         return lr
     return min_lr + (lr - min_lr) * 0.5 * (1. + math.cos(math.pi * (epoch - warmup_epochs) / (epochs - warmup_epochs)))
