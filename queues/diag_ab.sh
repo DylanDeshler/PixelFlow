@@ -53,20 +53,30 @@ diag_eval b_pixel 43785 || exit 1
 diag_eval tune_pixS_bn128 125100 || exit 1
 
 # ---- B: lr cooldown branches ---------------------------------------------------------------------------------------------------------
-cooldown() { # source-id source-iter target-epochs branch-id
-    local src=$1 it=$2 ep=$3 id=$4 dir; dir=$(rdir $4)
-    if [ ! -e "$dir/ckpt.pt" ]; then
-        python -c "import torch, sys; assert int(torch.load(sys.argv[1], map_location='cpu', weights_only=False)['iter_num']) == int(sys.argv[2])" \
-            "$(rdir $src)/ckpt.pt" "$it" || { echo "=== $src/ckpt.pt is not at update $it: stopping"; exit 1; }
-        mkdir -p "$dir" && cp "$(rdir $src)/ckpt.pt" "$dir/ckpt.pt"
-    fi
+ck_iter() { python -c "import torch, sys; print(int(torch.load(sys.argv[1], map_location='cpu', weights_only=False)['iter_num']))" "$1"; }
+cooldown() { # source-id: branch the run's resume checkpoint (wherever it is, with its optimizer state) into cool_{id}_e{epoch}
+             # and resume with the lr decaying linearly to 0 over 10 epochs; then the 10K CFG sweep at the end
+    local src=$1 it; it=$(cat "$Q/cool_${src}.from" 2>/dev/null || ck_iter "$(rdir $src)/ckpt.pt") || return 1
+    echo "$it" > "$Q/cool_${src}.from"
+    local e0=$(( it / 1251 )) id="cool_${src}_e$(( it / 1251 ))" dir; dir=$(rdir "cool_${src}_e$(( it / 1251 ))")
+    local ep=$(( e0 + 10 ))
+    if [ ! -e "$dir/ckpt.pt" ]; then mkdir -p "$dir" && cp "$(rdir $src)/ckpt.pt" "$dir/ckpt.pt"; fi
     step "$id" python train_jit.py $PIX_BASE $(cat "$STUDY/args/$src.txt") --epochs=$ep --eval_every_epochs=5 --converge_tol=0 \
         --cooldown_from=$it --cooldown_updates=12510 --out_dir="$dir" --init_from=resume || return 1
     local end; end=$(( it + 12510 ))
     cfg_sweep "${id}_cfg" $id $end "$dir/eval_diag_cfg"
 }
-cooldown b_pixel 43785 45 cool_b_pixel_e35 || exit 1
-cooldown tune_pixS_bn128 125100 110 cool_tune_pixS_bn128_e100 || exit 1
+# raw (non-EMA) weights: only the resume checkpoints hold them; evaluated at that checkpoint's step against EMA 0.02 there
+raw_eval() { # id
+    local id=$1 it dir; dir=$(rdir $1); it=$(cat "$Q/cool_${id}.from" 2>/dev/null || ck_iter "$dir/ckpt.pt")
+    step "diag_${id}_raw_resume" python eval_jit.py --ckpt="$dir/ckpt.pt" --data_dir=$DATA --phema_std=0 --ema=0 --sweep_num_images=10000 \
+        --final_num_images=10000 --out_dir="$dir/eval_diag_raw_resume" $GUIDE --cfgs=4.0,6.0 --seed=1
+    step "diag_${id}_ema_resume" python eval_jit.py --ckpt="$dir/ckpt.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
+        --final_num_images=10000 --out_dir="$dir/eval_diag_ema_resume" $GUIDE --cfgs=4.0,6.0 --seed=1
+}
+cooldown b_pixel || exit 1
+cooldown tune_pixS_bn128 || exit 1
+raw_eval b_pixel; raw_eval tune_pixS_bn128
 
 # ---- summary ---------------------------------------------------------------------------------------------------------------------------
 {
@@ -76,9 +86,11 @@ for p in "b_pixel:pixel B, epoch 35" "tune_pixS_bn128:pixel S, epoch 100"; do
     echo "  ${p#*:}"
     echo "    CFG sweep (EMA 0.02):           $(fids $d/eval_diag_cfg)"
     echo "    best CFG, EMA 0.01:             $(fids $d/eval_diag_ema0.01)"
-    echo "    best CFG, raw weights:          $(fids $d/eval_diag_raw)"
+    echo "    at the resume checkpoint, CFG 4/6: raw $(fids $d/eval_diag_raw_resume) | EMA 0.02 $(fids $d/eval_diag_ema_resume)"
     echo "    best CFG, 100 Heun steps:       $(fids $d/eval_diag_steps100)"
 done
-echo "    pixel B + 10-epoch lr cooldown:   $(fids $(rdir cool_b_pixel_e35)/eval_diag_cfg)   (epoch 45)"
-echo "    pixel S + 10-epoch lr cooldown:   $(fids $(rdir cool_tune_pixS_bn128_e100)/eval_diag_cfg)   (epoch 110)"
+for c in $STUDY/runs/cool_*; do
+    echo "    $(basename $c) + 10-epoch lr cooldown, at its end: $(fids $c/eval_diag_cfg)"
+    echo "        (the same run before the cooldown, CFG 4/6, EMA 0.02: $(fids $(rdir $(basename $c | sed 's/^cool_//; s/_e[0-9]*$//'))/eval_diag_ema_resume))"
+done
 } | tee "$STUDY/decisions/pixel_plateau_diag.txt"
