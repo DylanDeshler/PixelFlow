@@ -106,6 +106,8 @@ budget_pflops = 0.0 # trunk training compute: updates x batch x 3 x measured for
 budget_keep = '' # milestones as fractions of the run ('1/16,1/8,1/4,1/2,1'): an eval, a kept ckpt_{iter}.pt and a post-hoc EMA snapshot each
 train_frac = 1.0 # nested class-stratified training subset (subsets.py), shared with train_jit.py
 warmup_updates = -1 # >= 0: linear warm-up over this many updates instead of warmup_epochs
+cooldown_from = -1 # >= 0: from this update on, the lr decays linearly to 0 over cooldown_updates (as train_jit.py: a warmup-stable-decay
+cooldown_updates = 0 # cooldown branched from a constant-lr run's checkpoint)
 mup_base_width = 0 # muP-style width transfer, as train_jit.py (0 = off): fan-in-scaled matrices lr x base / width, wd x width / base
 aux_lr_mult = 1.0 # with Muon: the AdamW groups' lr (embeddings incl. the class-prefix table, patch embedding, readout, norms, biases) = lr x this
 phema_stds = '' # post-hoc EMA (phema.py): power-function EMAs to track, e.g. '0.05,0.10', snapshotted every epoch and at the milestones
@@ -218,7 +220,7 @@ if not out_dir: # pixel runs' naming (jit_common's short tokens); size in the mo
     changed = [_name_token(k, v) for k, v in config.items()
                if k not in tuple(ARCH) + ('vae', 'data_dir', 'latent_dir', 'runs_root', 'out_dir', 'init_from', 'recipe', 'epochs', 'eval_every_epochs',
                             'save_every_epochs', 'log_interval', 'device', 'dtype', 'compile', 'decode', 'attn_res_chunk', 'gen_batch_size',
-                            'fid_num_images', 'fid_cfg', 'fd_dino', 'eval_cfgs', 'eval_ckpt', 'eval_phema', 'eval_at', 'cfg_search', 'cfg_search_start', 'mup_base_width', 'eval_final_images', 'eval_out_dir', 'keep_ckpt_every_epochs', 'gradient_accumulation_steps', 'max_updates', 'budget_pflops', 'budget_keep', 'phema_stds', 'phema_dtype', 'phema_every_epochs', 'keep_ckpt_at_eval', 'converge_tol', 'converge_window', 'converge_patience', 'converge_min_epochs', 'guided_eval', 'guided_eval_images', 'guided_eval_std', 'settle_target_epochs', 'settle_tol', 'settle_patience', 'settle_min_epochs', 'settle_max_epochs', 'settle_kill', 'fid_interval_min', 'fid_interval_max', 'num_sampling_steps', 'probe_blocks',
+                            'fid_num_images', 'fid_cfg', 'fd_dino', 'eval_cfgs', 'eval_ckpt', 'eval_phema', 'eval_at', 'cfg_search', 'cfg_search_start', 'mup_base_width', 'eval_final_images', 'eval_out_dir', 'keep_ckpt_every_epochs', 'gradient_accumulation_steps', 'max_updates', 'budget_pflops', 'budget_keep', 'phema_stds', 'phema_dtype', 'phema_every_epochs', 'cooldown_from', 'cooldown_updates', 'keep_ckpt_at_eval', 'converge_tol', 'converge_window', 'converge_patience', 'converge_min_epochs', 'guided_eval', 'guided_eval_images', 'guided_eval_std', 'settle_target_epochs', 'settle_tol', 'settle_patience', 'settle_min_epochs', 'settle_max_epochs', 'settle_kill', 'fid_interval_min', 'fid_interval_max', 'num_sampling_steps', 'probe_blocks',
                             'probe_ts', 'probe_train_images', 'probe_val_images', 'eval_loss_images', 'seed') # (evaluation / system settings)
                and v != dict(_defaults, **RECIPES[recipe])[k]] # settings that differ from the recipe's (or the script's) values
     out_dir = os.path.join(runs_root, dataset, model_dir, '_'.join([recipe] + changed))
@@ -452,6 +454,8 @@ def sample_t(n):
     return torch.sigmoid(torch.randn(n, device=device) * P_std + P_mean)
 
 def get_lr(it):
+    if cooldown_from >= 0 and it >= cooldown_from:
+        return lr * max(0.0, 1.0 - (it - cooldown_from) / max(1, cooldown_updates))
     if warmup_updates >= 0:
         return lr * min(1.0, it / warmup_updates) if warmup_updates > 0 else lr
     e = it / iters_per_epoch
