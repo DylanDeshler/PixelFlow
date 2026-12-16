@@ -837,6 +837,14 @@ for sys_ in pixel $B_TOKS; do # pixel B, and latent B on each tokenizer that pay
     # B runs validate the frozen forecast over its whole curve: no convergence stop (the in-loop guided FID-2K flattens for strong
     # pixel models while unguided FID and held-out loss keep improving: pixel B, epochs 20-30). A B run that stopped early under the
     # old rule resumes to the full length; its final evaluation is then redone at the new end (final_eval keys on the last step).
+    # a B run that stopped early under the old rule resumes to the full length BEFORE any final evaluation: its last step may have no
+    # kept checkpoint (pixel B: the old box was terminated at epoch 55, after the in-loop eval but before ckpt_68805.pt), and train_gen's
+    # final evaluation of that step failed and skipped the resume (2026-12-16)
+    if [ -e "$(rdir "$id")/converged.json" ] && ! done_ok "${id}_full"; then
+        if [ "$fam" = pixel ]; then step "${id}_full" python train_jit.py $PIX_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$(rdir "$id")" --init_from=resume
+        else step "${id}_full" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$(rdir "$id")" --init_from=resume; fi
+        done_ok "${id}_full" || continue
+    fi
     train_gen $id $fam $(gen_width $fam 768) $(length_flags 1) $(recipe $fam 1 768) $extra --converge_tol=0 || continue
     if [ -e "$(rdir "$id")/converged.json" ]; then
         if [ "$fam" = pixel ]; then step "${id}_full" python train_jit.py $PIX_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$(rdir "$id")" --init_from=resume
