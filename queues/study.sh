@@ -209,31 +209,39 @@ fid50k() { # id family: fresh FID-50K at the final choice (seed 2)
 decay_end() { # id family: an lr-decay branch from the run's end (user, 2026-12-16: the constant lr sits on a noise floor; frontier.py's
                # decay model). Kept checkpoints hold no optimizer state, so the branch starts from the post-hoc EMA 0.02 at the run's last
                # kept step with a fresh optimizer (validated: 1.4% from a proper decay, pixel B epoch 55 -> 65) and decays the lr linearly
-               # to 0 over 10 epochs. Then FID-10K (EMA 0.02, fresh samples, seed 1, CFG 2/3 x and 1 x the run's final scale) of the branch's
-               # end and of the run's end: frontier.py moves the constant side 10 epochs along the run's own curve (br_<id>_e<E>)
+               # to 0 over 10 epochs. Then FID-10K (fresh samples, seed 1) of the branch's end and of the run's end, each at CFG 2/3, 1 and
+               # 3/2 x the run's final scale (bracketing: the W192 pair's best sat at the grid edge) and at post-hoc EMA 0.02 and the run's
+               # final EMA (a long EMA is itself part of what a decay buys: comparing at 0.02 only handicaps the constant run); each side
+               # takes its best. frontier.py moves the constant side 10 epochs along the run's own curve (br_<id>_e<E>)
     local id=$1 fam=$2 dir; dir=$(rdir "$id")
     local it; it=$(final_iter "$dir")
     [ -n "$it" ] && [ $(( it % 1251 )) -eq 0 ] || { echo "=== decay_end $id: no full-data final step ($it)"; return 1; }
     local e=$(( it / 1251 )) end=$(( it + 12510 )); local br=br_${id}_e$e; local bdir; bdir=$(rdir "$br")
-    local c; c=$(awk '{print $2}' "$dir/final_choice.txt") || return 1
-    local cfgs; cfgs=$(python -c "c = float('$c'); print(f'{c * 2 / 3:.3g},{c:.4g}')")
+    local sc c; read -r sc c < "$dir/final_choice.txt" || return 1
+    local cfgs; cfgs=$(python -c "c = float('$c'); print(f'{c * 2 / 3:.3g},{c:.4g},{c * 1.5:.3g}')")
     local start="--branch_src=$dir --branch_step=$it --branch_std=0.02"
     [ -e "$bdir/ckpt.pt" ] && start="--init_from=resume"
     if [ "$fam" = pixel ]; then
         step "$br" python train_jit.py $PIX_BASE $(cat "$STUDY/args/$id.txt") --epochs=$(( e + 10 )) --eval_every_epochs=10 --converge_tol=0 \
             --cooldown_from=$it --cooldown_updates=12510 --out_dir="$bdir" $start || return 1
-        step "${br}_dec10k" python eval_jit.py --ckpt="$bdir/ckpt_$end.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
-            --final_num_images=10000 --out_dir="$bdir/eval_dec10k" $GUIDE_INTERVAL --cfgs=$cfgs --seed=1 --plot=False || return 1
-        step "${br}_const10k" python eval_jit.py --ckpt="$dir/ckpt_$it.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
-            --final_num_images=10000 --out_dir="$dir/eval_const10k_e$e" $GUIDE_INTERVAL --cfgs=$cfgs --seed=1 --plot=False
     else
         step "$br" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --epochs=$(( e + 10 )) --eval_every_epochs=10 --converge_tol=0 \
             --cooldown_from=$it --cooldown_updates=12510 --out_dir="$bdir" $start || return 1
-        step "${br}_dec10k" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$bdir" --init_from=resume --eval_phema=0.02 \
-            --eval_at=$end --fid_num_images=10000 --eval_final_images=0 --eval_out_dir="$bdir/eval_dec10k" --eval_cfgs=$cfgs --seed=1 || return 1
-        step "${br}_const10k" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$dir" --init_from=resume --eval_phema=0.02 \
-            --eval_at=$it --fid_num_images=10000 --eval_final_images=0 --eval_out_dir="$dir/eval_const10k_e$e" --eval_cfgs=$cfgs --seed=1
     fi
+    local sig
+    for sig in $(echo 0.02 "$sc" | tr ' ' '\n' | sort -u); do
+        if [ "$fam" = pixel ]; then
+            step "${br}_dec10k_s$sig" python eval_jit.py --ckpt="$bdir/ckpt_$end.pt" --data_dir=$DATA --phema_std=$sig --sweep_num_images=10000 \
+                --final_num_images=10000 --out_dir="$bdir/eval_dec10k_s$sig" $GUIDE_INTERVAL --cfgs=$cfgs --seed=1 --plot=False || return 1
+            step "${br}_const10k_s$sig" python eval_jit.py --ckpt="$dir/ckpt_$it.pt" --data_dir=$DATA --phema_std=$sig --sweep_num_images=10000 \
+                --final_num_images=10000 --out_dir="$dir/eval_const10k_e${e}_s$sig" $GUIDE_INTERVAL --cfgs=$cfgs --seed=1 --plot=False || return 1
+        else
+            step "${br}_dec10k_s$sig" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$bdir" --init_from=resume --eval_phema=$sig \
+                --eval_at=$end --fid_num_images=10000 --eval_final_images=0 --eval_out_dir="$bdir/eval_dec10k_s$sig" --eval_cfgs=$cfgs --seed=1 || return 1
+            step "${br}_const10k_s$sig" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$dir" --init_from=resume --eval_phema=$sig \
+                --eval_at=$it --fid_num_images=10000 --eval_final_images=0 --eval_out_dir="$dir/eval_const10k_e${e}_s$sig" --eval_cfgs=$cfgs --seed=1 || return 1
+        fi
+    done
 }
 manifest() { # id family width frac tokenizer-ckpt|-: one line per discovery / validation run (frontier.py)
     local m=$STUDY/manifest.jsonl
@@ -785,6 +793,24 @@ fi
 for r_ in $PW m_pixel_w256_frac1; do # the W192 pixel run (the weight-decay winner, tune_pix_wd4) and the W256 cell
     [ -d "$(rdir "$r_")" ] && { decay_end "$r_" pixel || true; }
 done
+# top-ups for queues/decay_branches.sh's matched pairs whose best sat at the top of their CFG grid (4 / 6 pixel, 6 / 9 latent), and latent
+# W192 at its own final EMA (0.05): each side takes its best over every evaluation (frontier.py best10k)
+topup() { # step-name family src-id step sigma cfgs out-dir: one more FID-10K evaluation of a kept step (fresh samples, seed 1)
+    local name=$1 fam=$2 src=$3 it=$4 sig=$5 cf=$6 out=$7
+    if [ "$fam" = pixel ]; then
+        step "$name" python eval_jit.py --ckpt="$(rdir "$src")/ckpt_$it.pt" --data_dir=$DATA --phema_std=$sig --sweep_num_images=10000 \
+            --final_num_images=10000 --out_dir="$out" $GUIDE_INTERVAL --cfgs=$cf --seed=1 --plot=False
+    else
+        step "$name" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$src.txt") --out_dir="$(rdir "$src")" --init_from=resume --eval_phema=$sig \
+            --eval_at=$it --fid_num_images=10000 --eval_final_images=0 --eval_out_dir="$out" --eval_cfgs=$cf --seed=1
+    fi
+}
+topup topup_b_pixel_e35_const pixel b_pixel 43785 0.02 9.0 "$(rdir b_pixel)/eval_const10k_e35_s0.02" || true
+topup topup_pixS_e60_const pixel tune_pixS_bn128 75060 0.02 9.0 "$(rdir tune_pixS_bn128)/eval_const10k_e60_s0.02" || true
+topup topup_pixS_e60_dec pixel br_tune_pixS_bn128_e50 75060 0.02 9.0 "$(rdir br_tune_pixS_bn128_e50)/eval_dec10k_s0.02" || true
+topup topup_latW192_e60_const latent tune_lat_lr0.00113 75060 0.05 6.0,9.0,13.5 "$(rdir tune_lat_lr0.00113)/eval_const10k_e60_s0.05" || true
+[ -e "$STUDY/args/br_tune_lat_lr0.00113_e50.txt" ] || cp "$STUDY/args/tune_lat_lr0.00113.txt" "$STUDY/args/br_tune_lat_lr0.00113_e50.txt"
+topup topup_latW192_e60_dec latent br_tune_lat_lr0.00113_e50 75060 0.05 6.0,9.0,13.5 "$(rdir br_tune_lat_lr0.00113_e50)/eval_dec10k_s0.05" || true
 
 # latent B on a tokenizer larger than DiTo-$TOK_TUNE_SIZE only if that tokenizer pays off at the largest grid width (S): its S-width latent
 # cell's predicted converged guided FID beats DiTo-$TOK_TUNE_SIZE's by more than B_TOK_GAIN (3%; matched cells differed by ~1% at W192 and

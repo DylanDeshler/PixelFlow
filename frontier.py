@@ -152,12 +152,21 @@ print(f"  floor (in-loop FID of real held-out images) {FLOOR:.2f}" + ("; one dat
 FLOOR10K = 3.98 # real held-out images' FID-10K (latent_rfid.py --real_only): the floor of the decay pairs' FID-10K
 
 def best10k(d):
-    fs = sorted(glob.glob(os.path.join(d, 'eval_*.json')))
-    if not fs:
-        return None
-    r = json.load(open(fs[-1]))
-    f = {k: v['fid'] for k, v in (r.get('final') or {}).items() if isinstance(v, dict) and 'fid' in v} or r.get('fid', {})
-    return min(float(v) for v in f.values()) if f else None
+    # the best FID over every evaluation dir d or d_s<sigma> (eval_dec10k, eval_dec10k_s0.02, eval_dec10k_s0.10, ...): each side of a decay
+    # pair takes its best CFG scale and post-hoc EMA; a best at the top of a CFG grid is flagged (the optimum may lie past it)
+    best = None
+    for dd in sorted(glob.glob(d) + glob.glob(d + '_s*')):
+        for f in sorted(glob.glob(os.path.join(dd, 'eval_*.json')))[-1:]:
+            r = json.load(open(f))
+            fd = {k: v['fid'] for k, v in (r.get('final') or {}).items() if isinstance(v, dict) and 'fid' in v} or r.get('fid', {})
+            if not fd:
+                continue
+            k = min(fd, key=lambda k: float(fd[k]))
+            if len(fd) >= 2 and float(k) == max(map(float, fd)):
+                print(f"  note: {os.path.relpath(dd, args.study)}: best CFG {k} is the top of its grid")
+            if best is None or float(fd[k]) < best:
+                best = float(fd[k])
+    return best
 
 def curve_at(run_dir, e):
     # the run's in-loop guided FID-2K at epoch e: interpolated inside the measured range, else its power-law fit (predict_fid.predict)
