@@ -58,6 +58,7 @@ parser.add_argument('--bootstrap', type=int, default=200, help='bootstrap refits
 parser.add_argument('--measured_tokenizers', action='store_true', help='allocate over the measured tokenizer sizes only')
 parser.add_argument('--latent_shift', type=float, default=0.0, help='added to every latent in-loop FID (sensitivity: the 2K-vs-10K family offset difference)')
 parser.add_argument('--no_decay', action='store_true', help='fit the constant-lr curves as measured (no lr-decay adjustment)')
+parser.add_argument('--gamma_extrap', action='store_true', help='extrapolate the decay model past the measured branches (default: held at their edge)')
 parser.add_argument('--floor', type=float, default=-1, help="the in-loop FID's floor (real held-out images at its sample count); -1 = from the runs' data dir")
 args = parser.parse_args()
 
@@ -216,13 +217,16 @@ def fit_gamma(pairs):
             cols.append(np.log([q['T'] for q in pp])); names.append('logT')
         X = np.stack(cols, 1)
         coef, *_ = np.linalg.lstsq(X, y, rcond=None)
-        gm[fam] = dict(zip(names, coef))
+        gm[fam] = dict(zip(names, coef), _range={'N': (min(q['N'] for q in pp), max(q['N'] for q in pp)),
+                                                  'T': (min(q['T'] for q in pp), max(q['T'] for q in pp))})
     return gm
 
 def gamma_of(gm, fam, N, T):
     c = gm.get(fam) if gm else None
     if not c:
         return 1.0
+    if '_range' in c and not args.gamma_extrap: # held at the measured edge: the decay effect is not extrapolated past its branches
+        N, T = float(np.clip(N, *c['_range']['N'])), float(np.clip(T, *c['_range']['T']))
     v = c['1'] + c.get('logN', 0.0) * np.log(N) + c.get('logT', 0.0) * np.log(T)
     return float(min(1.0, np.exp(v)))
 
@@ -239,7 +243,7 @@ if DPAIRS:
               f"{'  [' + q['how'] + ']' if q.get('how') and q['how'] != 'measured' else ''}"
               f" (model {gamma_of(GM, q['family'], q['N'], q['T']):.3f})")
     for fam, c in GM.items():
-        print(f"    {fam}: log gamma = " + (' + '.join(f'{v:.3f} {k}' for k, v in c.items()) if c else 'no branches (gamma = 1)'))
+        print(f"    {fam}: log gamma = " + (' + '.join(f'{v:.3f} {k}' for k, v in c.items() if k != '_range') if c else 'no branches (gamma = 1)'))
     points[:] = adjust(points, GM)
 elif not args.no_decay:
     print("  no decay branches found: constant-lr curves fitted as measured (they understate what a decayed run reaches)")
