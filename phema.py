@@ -104,7 +104,8 @@ def reconstruct(snap_dir, at, std):
     assert use and any(s[0] == at for s in use), f'no power-EMA snapshots at step {at} in {snap_dir}'
     coef = solve_coefficients(np.array([s[0] for s in use]), np.array([s[1] for s in use]), at, [std])[:, 0]
     acc = None
-    for c, (_, _, path) in zip(coef, use):
+    keep = [(c, s) for c, s in zip(coef, use) if abs(c) > 1e-6 * np.abs(coef).max()] # (an exact snapshot of the target gets weight 1, the rest ~0)
+    for c, (_, _, path) in keep:
         snap = torch.load(path, map_location='cpu', weights_only=False)
         if acc is None:
             acc = {n: torch.zeros_like(snap['model'][n], dtype=torch.float32) for n in snap['params']}
