@@ -193,7 +193,7 @@ def decay_pairs():
             continue
         res_ = json.load(open(os.path.join(src, 'config.json')))['resolved']
         pairs.append({'name': os.path.basename(d), 'family': 'latent' if res_.get('latent_dir') else 'pixel', 'N': float(res_.get('params') or res_.get('trunk_params')),
-                      'T': e_end * predict_fid.FULL_TRAIN, 'epochs': e_end, 'decayed': f_dec, 'constant': f_const, 'how': how,
+                      'T': e_end * predict_fid.FULL_TRAIN, 'epochs': e_end, 'decayed': f_dec, 'constant': f_const, 'how': how, 'src': m_.group(2),
                       'gamma': min(1.0, (f_dec - FLOOR10K) / (f_const - FLOOR10K))})
     # a br_ pair supersedes a cool_ pair of the same source and epoch
     have = {(re.sub(r'^(br|cool)_', '', q['name'])) for q in pairs if q['name'].startswith('br_')}
@@ -700,10 +700,15 @@ try:
                         a.plot([p['C'] for p in sel], [p['fid'] for p in sel], ls='none', marker=w_mark[w], ms=5.5, mew=1.2,
                                color=shade, mfc='none' if hollow else shade, mec=shade if hollow else ps.SURFACE, alpha=0.9,
                                label=f"{fam} {wnames.get(w, f'W{w}')}" + (f' (DiTo-{tz})' if fam == 'latent' and tz else ''))
-                if DPAIRS and float(frac) == 1.0: # the measured decay branches (their decayed FID at the branch end's total compute)
+                if DPAIRS and float(frac) == 1.0: # the measured decay branches
                     dp = [q for q in DPAIRS if q['family'] == fam]
-                    xs_ = [next((pp['C'] for pp in sorted(points, key=lambda z: abs(z['T'] - q['T'])) if pp['run'] == re.match(r'(cool|br)_(.+)_e\d+$', q['name']).group(2)), None) for q in dp]
-                    sel_ = [(x, q['decayed']) for x, q in zip(xs_, dp) if x]
+                    sel_ = []
+                    for q in dp: # at the branch end's total compute, in in-loop units: FLOOR + gamma x (the constant run's FID-2K there - FLOOR)
+                        r_ = next((x for x in runs if x['id'] == q['src']), None)
+                        g_ = curve_at(r_['run'], q['epochs']) if r_ else None
+                        if g_ is not None:
+                            g_ += args.latent_shift if fam == 'latent' else 0.0
+                            sel_.append((r_['offset_pflops'] + q['T'] * 3 * r_['fwd_gflops'] / 1e6, FLOOR + q['gamma'] * (g_ - FLOOR)))
                     if sel_:
                         a.plot(*zip(*sel_), ls='none', marker='*', ms=11, color=ramp[fam](0.9), mec=ps.INK, mew=0.6, label=f'{fam} decay branches (measured)')
                 cur = [(r_['C'], r_[fam]['fid']) for r_ in out['frontier'][frac]['allocation'] if r_[fam]]
