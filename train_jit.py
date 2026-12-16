@@ -276,6 +276,9 @@ mup_base_bottleneck = 0 # the base width's bottleneck (0 = this run's: no bottle
 aux_lr_mult = 1.0 # with Muon: the AdamW groups' lr (embeddings incl. the class-prefix table, patch embedding, readout, norms, biases) = lr x this
 lr_schedule = 'constant' # 'constant' or 'cosine'
 min_lr = 0.0
+branch_src = '' # a decay branch from a kept checkpoint (which hold no raw weights or optimizer state): start at branch_step of the run in
+branch_step = -1 # branch_src from its post-hoc EMA at sigma_rel branch_std (rebuilt from its snapshots); the tracked power EMAs are rebuilt
+branch_std = 0.02 # exactly at that step (snapshots of those widths exist there); the optimizer starts fresh. Resuming a branch is a normal resume
 cooldown_from = -1 # >= 0: from this update on, the lr (all groups) decays linearly to 0 over cooldown_updates (a warmup-stable-decay
 cooldown_updates = 0 # cooldown, e.g. branched from a constant-lr run's checkpoint to test whether its plateau is the lr's noise floor)
 weight_decay = 0.0
@@ -901,6 +904,26 @@ if init_from == 'resume':
     train_seconds = checkpoint.get('train_seconds', 0.0)
     sampler.epoch = iter_num // iters_per_epoch
     checkpoint = None # free up memory
+elif branch_src:
+    from phema import reconstruct
+    snap = os.path.join(branch_src, 'phema')
+    names_ = [n for n, _ in denoiser.named_parameters()]
+    w_ = reconstruct(snap, branch_step, branch_std)
+    with torch.no_grad():
+        for n, p in denoiser.named_parameters():
+            p.copy_(w_[n].to(device, p.dtype))
+    kept_ = os.path.join(branch_src, f'ckpt_{branch_step}.pt')
+    ck_ = torch.load(kept_, map_location='cpu', weights_only=False) if os.path.exists(kept_) else {}
+    for k_, attr_ in (('model_ema1', 'ema_params1'), ('model_ema2', 'ema_params2')):
+        src_ = ck_.get(k_) or w_
+        setattr(denoiser, attr_, [src_[n].to(device).float().clone() for n in names_])
+    stds_ = [float(v) for v in phema_stds.split(',') if v]
+    phema_state = {'stds': stds_, 'emas': [[reconstruct(snap, branch_step, sd)[n] for n in names_] for sd in stds_]} if stds_ else None
+    iter_num = branch_step
+    sampler.epoch = iter_num // iters_per_epoch
+    ck_ = w_ = None
+    print(f"branch: {branch_src} at update {branch_step} (epoch {branch_step / iters_per_epoch:.1f}): weights = its post-hoc EMA {branch_std}, "
+          f"power EMAs {stds_} rebuilt there, fresh optimizer")
 else:
     denoiser.ema_params1 = [p.detach().clone() for p in denoiser.parameters()]
     denoiser.ema_params2 = [p.detach().clone() for p in denoiser.parameters()]

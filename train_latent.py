@@ -106,6 +106,9 @@ budget_pflops = 0.0 # trunk training compute: updates x batch x 3 x measured for
 budget_keep = '' # milestones as fractions of the run ('1/16,1/8,1/4,1/2,1'): an eval, a kept ckpt_{iter}.pt and a post-hoc EMA snapshot each
 train_frac = 1.0 # nested class-stratified training subset (subsets.py), shared with train_jit.py
 warmup_updates = -1 # >= 0: linear warm-up over this many updates instead of warmup_epochs
+branch_src = '' # a decay branch from a kept checkpoint (as train_jit.py): start at branch_step of the run in branch_src from its post-hoc
+branch_step = -1 # EMA at sigma_rel branch_std; the tracked power EMAs are rebuilt exactly at that step; the optimizer starts fresh
+branch_std = 0.02
 cooldown_from = -1 # >= 0: from this update on, the lr decays linearly to 0 over cooldown_updates (as train_jit.py: a warmup-stable-decay
 cooldown_updates = 0 # cooldown branched from a constant-lr run's checkpoint)
 mup_base_width = 0 # muP-style width transfer, as train_jit.py (0 = off): fan-in-scaled matrices lr x base / width, wd x width / base
@@ -220,7 +223,7 @@ if not out_dir: # pixel runs' naming (jit_common's short tokens); size in the mo
     changed = [_name_token(k, v) for k, v in config.items()
                if k not in tuple(ARCH) + ('vae', 'data_dir', 'latent_dir', 'runs_root', 'out_dir', 'init_from', 'recipe', 'epochs', 'eval_every_epochs',
                             'save_every_epochs', 'log_interval', 'device', 'dtype', 'compile', 'decode', 'attn_res_chunk', 'gen_batch_size',
-                            'fid_num_images', 'fid_cfg', 'fd_dino', 'eval_cfgs', 'eval_ckpt', 'eval_phema', 'eval_at', 'cfg_search', 'cfg_search_start', 'mup_base_width', 'eval_final_images', 'eval_out_dir', 'keep_ckpt_every_epochs', 'gradient_accumulation_steps', 'max_updates', 'budget_pflops', 'budget_keep', 'phema_stds', 'phema_dtype', 'phema_every_epochs', 'cooldown_from', 'cooldown_updates', 'keep_ckpt_at_eval', 'converge_tol', 'converge_window', 'converge_patience', 'converge_min_epochs', 'guided_eval', 'guided_eval_images', 'guided_eval_std', 'settle_target_epochs', 'settle_tol', 'settle_patience', 'settle_min_epochs', 'settle_max_epochs', 'settle_kill', 'fid_interval_min', 'fid_interval_max', 'num_sampling_steps', 'probe_blocks',
+                            'fid_num_images', 'fid_cfg', 'fd_dino', 'eval_cfgs', 'eval_ckpt', 'eval_phema', 'eval_at', 'cfg_search', 'cfg_search_start', 'mup_base_width', 'eval_final_images', 'eval_out_dir', 'keep_ckpt_every_epochs', 'gradient_accumulation_steps', 'max_updates', 'budget_pflops', 'budget_keep', 'phema_stds', 'phema_dtype', 'phema_every_epochs', 'cooldown_from', 'cooldown_updates', 'branch_src', 'branch_step', 'branch_std', 'keep_ckpt_at_eval', 'converge_tol', 'converge_window', 'converge_patience', 'converge_min_epochs', 'guided_eval', 'guided_eval_images', 'guided_eval_std', 'settle_target_epochs', 'settle_tol', 'settle_patience', 'settle_min_epochs', 'settle_max_epochs', 'settle_kill', 'fid_interval_min', 'fid_interval_max', 'num_sampling_steps', 'probe_blocks',
                             'probe_ts', 'probe_train_images', 'probe_val_images', 'eval_loss_images', 'seed') # (evaluation / system settings)
                and v != dict(_defaults, **RECIPES[recipe])[k]] # settings that differ from the recipe's (or the script's) values
     out_dir = os.path.join(runs_root, dataset, model_dir, '_'.join([recipe] + changed))
@@ -437,13 +440,32 @@ elif init_from == 'resume':
     phema_state = ck.get('phema')
     print(f"resumed at iter {iter_num} (epoch {iter_num / iters_per_epoch:.2f})")
     del ck
+elif branch_src:
+    from phema import reconstruct
+    _snap = os.path.join(branch_src, 'phema')
+    _names = [n for n, _ in net.named_parameters()]
+    _w = reconstruct(_snap, branch_step, branch_std)
+    with torch.no_grad():
+        for n, p in net.named_parameters():
+            p.copy_(_w[n].to(device, p.dtype))
+    _kept = os.path.join(branch_src, f'ckpt_{branch_step}.pt')
+    _ck = torch.load(_kept, map_location='cpu', weights_only=False) if os.path.exists(_kept) else {}
+    ema1 = [(_ck.get('ema1') or _w)[n].to(device).float().clone() for n in _names]
+    ema2 = [(_ck.get('ema2') or _w)[n].to(device).float().clone() for n in _names]
+    _stds = [float(v) for v in phema_stds.split(',') if v]
+    phema_state = {'stds': _stds, 'emas': [[reconstruct(_snap, branch_step, sd)[n] for n in _names] for sd in _stds]} if _stds else None
+    iter_num = branch_step
+    _ck = _w = None
+    print(f"branch: {branch_src} at update {branch_step} (epoch {branch_step / iters_per_epoch:.1f}): weights = its post-hoc EMA {branch_std}, "
+          f"power EMAs {_stds} rebuilt there, fresh optimizer")
 phema = None # post-hoc EMA: power-function EMAs of every parameter, snapshotted for reconstruction (phema.reconstruct)
 if phema_stds and not (eval_cfgs or cfg_search):
     from phema import PowerEMA
     phema = PowerEMA(net.parameters(), [float(v) for v in phema_stds.split(',') if v])
-    if init_from == 'resume' and iter_num > 0:
-        assert phema_state is not None, f'--phema_stds on a resumed run without power EMAs in its checkpoint (iter {iter_num}): they must start at step 1'
+    if phema_state is not None:
         phema.load_state(phema_state, device)
+    elif iter_num > 0:
+        raise SystemExit(f'--phema_stds on a resumed run without power EMAs in its checkpoint (iter {iter_num}): they must start at step 1')
 if compile:
     print("compiling the model... (the first iteration and the first eval take a few minutes)")
     net.compile()
