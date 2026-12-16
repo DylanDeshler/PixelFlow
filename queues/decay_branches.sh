@@ -4,7 +4,7 @@
 # a branch starts from the run's post-hoc EMA 0.02 at that step with a fresh optimizer (train_*.py --branch_src), then decays the lr
 # linearly to 0 over 10 epochs (12,510 updates). First a validation against the proper decay of pixel B from its resume checkpoint
 # (epoch 55 -> 65: FID-10K 10.11 at CFG 4); more than 5% apart and the queue stops (runs/queue_logs/work.finished says why).
-# Then the branches the decay model is fitted on (each run's in-loop guided FID at the branch end vs the constant run's at that epoch).
+# Then the branches the decay model is fitted on: FID-10K of each branch's end and of the constant run's kept checkpoint at the same step.
 # Resumable (done markers); box 1's keepalive restarts it after the scheduled stops.
 #   bash queues/decay_branches.sh 2>&1 | tee -a runs/queue_logs/work.log
 set -u
@@ -54,6 +54,22 @@ branch() { # family src-id epoch: a decay branch from the run's kept checkpoint 
     fi
 }
 
+pair10k() { # family src-id epoch: FID-10K (EMA 0.02, fresh samples, seed 1) of the branch's end and of the constant run's kept
+             # checkpoint at the same step: the decay model's measurement (matched steps, no extrapolation)
+    local fam=$1 src=$2 e=$3 end=$(( ($3 + 10) * 1251 )); local br; br=$(rdir "br_${src}_e$3")
+    if [ "$fam" = pixel ]; then
+        step "br_${src}_e${e}_dec10k" python eval_jit.py --ckpt="$br/ckpt_$end.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
+            --final_num_images=10000 --out_dir="$br/eval_dec10k" $GUIDE --cfgs=4.0,6.0 --seed=1 --plot=False || return 1
+        step "br_${src}_e${e}_const10k" python eval_jit.py --ckpt="$(rdir $src)/ckpt_$end.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
+            --final_num_images=10000 --out_dir="$(rdir $src)/eval_const10k_e$(( e + 10 ))" $GUIDE --cfgs=4.0,6.0 --seed=1 --plot=False
+    else
+        step "br_${src}_e${e}_dec10k" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$src.txt") --out_dir="$br" --init_from=resume --eval_phema=0.02 \
+            --eval_at=$end --fid_num_images=10000 --eval_final_images=0 --eval_out_dir="$br/eval_dec10k" --eval_cfgs=6.0,9.0 --seed=1 || return 1
+        step "br_${src}_e${e}_const10k" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$src.txt") --out_dir="$(rdir $src)" --init_from=resume --eval_phema=0.02 \
+            --eval_at=$end --fid_num_images=10000 --eval_final_images=0 --eval_out_dir="$(rdir $src)/eval_const10k_e$(( e + 10 ))" --eval_cfgs=6.0,9.0 --seed=1
+    fi
+}
+
 # ---- validation: a branch from pixel B's epoch-55 EMA vs the proper decay from its resume checkpoint (cool_b_pixel_e55) -------------
 branch pixel b_pixel 55 || exit 1
 step "br_b_pixel_e55_cfg" python eval_jit.py --ckpt="$BR_DIR/ckpt_$BR_END.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
@@ -71,9 +87,9 @@ python -c "import sys; sys.exit(0 if float('$gap') <= 0.05 else 1)" \
     || finish "stopped after validation: a branch from the post-hoc EMA with a fresh optimizer is more than 5% from the proper decay ($(cat $Q/branch_validation.txt))"
 
 # ---- the branches the decay model is fitted on -------------------------------------------------------------------------------------
-branch pixel b_pixel 25 || exit 1
-branch pixel b_pixel 40 || exit 1
-branch latent m_S_w384_frac1 20 || exit 1
-branch pixel tune_pixS_bn128 50 || exit 1
-branch latent tune_lat_lr0.00113 50 || exit 1
+branch pixel b_pixel 25 && pair10k pixel b_pixel 25 || exit 1
+branch pixel b_pixel 40 && pair10k pixel b_pixel 40 || exit 1
+branch latent m_S_w384_frac1 20 && pair10k latent m_S_w384_frac1 20 || exit 1
+branch pixel tune_pixS_bn128 50 && pair10k pixel tune_pixS_bn128 50 || exit 1
+branch latent tune_lat_lr0.00113 50 && pair10k latent tune_lat_lr0.00113 50 || exit 1
 finish "all decay branches done: $(ls -d $STUDY/runs/br_* | xargs -n1 basename | tr '\n' ' ')"

@@ -39,6 +39,7 @@ $ python frontier.py --study=runs/study --predict_width=768
 """
 
 import os
+import re
 import glob
 import json
 import hashlib
@@ -56,6 +57,7 @@ parser.add_argument('--extrap', type=float, default=1000, help='crossover search
 parser.add_argument('--bootstrap', type=int, default=200, help='bootstrap refits for the crossover uncertainty')
 parser.add_argument('--measured_tokenizers', action='store_true', help='allocate over the measured tokenizer sizes only')
 parser.add_argument('--latent_shift', type=float, default=0.0, help='added to every latent in-loop FID (sensitivity: the 2K-vs-10K family offset difference)')
+parser.add_argument('--no_decay', action='store_true', help='fit the constant-lr curves as measured (no lr-decay adjustment)')
 parser.add_argument('--floor', type=float, default=-1, help="the in-loop FID's floor (real held-out images at its sample count); -1 = from the runs' data dir")
 args = parser.parse_args()
 
@@ -137,6 +139,110 @@ FLOOR = args.floor if args.floor >= 0 else predict_fid.floor_of(runs[0]['run'])
 SINGLE_D = len({p['D'] for p in points}) == 1
 R_MAX = max((p['r'] for p in points if p['family'] == 'latent'), default=None) # the measured rFID range's upper end
 print(f"  floor (in-loop FID of real held-out images) {FLOOR:.2f}" + ("; one data size: no data term" if SINGLE_D else ''))
+
+# ---- lr-decay adjustment ------------------------------------------------------------------------------------------------------------
+# Every run trains at a constant lr, which leaves its weights on a noise floor; a short linear decay to 0 removes most of it (a 10-epoch
+# decay: pixel B -20%, pixel S -8%, latent -2..4% FID-10K), so each constant-lr point understates what its budget reaches, by an amount
+# that depends on family and size. Decay branches (study/runs/cool_<src>_e<E> from a resume checkpoint, br_<src>_e<E> from a kept
+# checkpoint's post-hoc EMA) measure it: gamma = (decayed - floor) / (constant - floor) at the branch's end, the constant run's in-loop
+# guided FID at the same epoch (interpolated, or extrapolated by predict_fid when the constant run stopped earlier). Per family:
+# log gamma = a + b log N + c log T (>= 4 pairs spanning >= 2 sizes and lengths; fewer: a + b log N, or a constant), gamma <= 1; every
+# constant-lr point becomes floor + gamma (FID - floor) before the laws are fitted. The pairs are resampled in the bootstrap.
+FLOOR10K = 3.98 # real held-out images' FID-10K (latent_rfid.py --real_only): the floor of the decay pairs' FID-10K
+
+def best10k(d):
+    fs = sorted(glob.glob(os.path.join(d, 'eval_*.json')))
+    if not fs:
+        return None
+    r = json.load(open(fs[-1]))
+    f = {k: v['fid'] for k, v in (r.get('final') or {}).items() if isinstance(v, dict) and 'fid' in v} or r.get('fid', {})
+    return min(float(v) for v in f.values()) if f else None
+
+def curve_at(run_dir, e):
+    # the run's in-loop guided FID-2K at epoch e: interpolated inside the measured range, else its power-law fit (predict_fid.predict)
+    h = sorted(predict_fid.history(run_dir, 'val/guided_fid'))
+    if not h:
+        return None
+    xs, fs = zip(*h)
+    if xs[0] <= e <= xs[-1]:
+        return float(np.interp(e, xs, fs))
+    return predict_fid.predict(h, e, floor=FLOOR)
+
+def decay_pairs():
+    # FID-10K pairs at matched steps: decayed (branch end, epoch E+10) vs constant lr at E+10, gamma floor-relative to FLOOR10K
+    #   br_<src>_e<E>:   br/eval_dec10k vs <src>/eval_const10k_e<E+10> (both measured)
+    #   cool_<src>_e<E>: cool/eval_diag_cfg vs the source's FID-10K at E (eval_diag_ema_resume / eval_diag_before), moved to E+10
+    #                    along the source's own in-loop curve (floor-relative ratio), so the 10 extra epochs are not counted as decay gain
+    rd = os.path.join(args.study, 'runs'); pairs = []
+    for d in sorted(glob.glob(os.path.join(rd, 'br_*')) + glob.glob(os.path.join(rd, 'cool_*'))):
+        m_ = re.match(r'(br|cool)_(.+)_e(\d+)$', os.path.basename(d))
+        if not m_:
+            continue
+        kind, src, e0 = m_.group(1), os.path.join(rd, m_.group(2)), int(m_.group(3)); e_end = e0 + 10
+        if not os.path.exists(os.path.join(src, 'config.json')):
+            continue
+        if kind == 'br':
+            f_dec, f_const, how = best10k(os.path.join(d, 'eval_dec10k')), best10k(os.path.join(src, f'eval_const10k_e{e_end}')), 'measured'
+        else:
+            f_dec = best10k(os.path.join(d, 'eval_diag_cfg'))
+            f0 = best10k(os.path.join(src, 'eval_diag_ema_resume')) or best10k(os.path.join(src, 'eval_diag_before'))
+            g0, g1 = curve_at(src, e0), curve_at(src, e_end)
+            f_const = (FLOOR10K + (f0 - FLOOR10K) * min(1.0, (g1 - FLOOR) / (g0 - FLOOR))) if None not in (f0, g0, g1) and g0 > FLOOR and g1 > FLOOR else None
+            how = f'10K at {e0} = {f0:.2f}, moved by in-loop {g0:.2f}->{g1:.2f}' if f_const else ''
+        if f_dec is None or f_const is None or f_const <= FLOOR10K or f_dec <= FLOOR10K:
+            continue
+        res_ = json.load(open(os.path.join(src, 'config.json')))['resolved']
+        pairs.append({'name': os.path.basename(d), 'family': 'latent' if res_.get('latent_dir') else 'pixel', 'N': float(res_.get('params') or res_.get('trunk_params')),
+                      'T': e_end * predict_fid.FULL_TRAIN, 'epochs': e_end, 'decayed': f_dec, 'constant': f_const, 'how': how,
+                      'gamma': min(1.0, (f_dec - FLOOR10K) / (f_const - FLOOR10K))})
+    # a br_ pair supersedes a cool_ pair of the same source and epoch
+    have = {(re.sub(r'^(br|cool)_', '', q['name'])) for q in pairs if q['name'].startswith('br_')}
+    return [q for q in pairs if q['name'].startswith('br_') or re.sub(r'^cool_', '', q['name']) not in have]
+
+def fit_gamma(pairs):
+    # per family: coefficients of log gamma on [1, log N, log T] (unidentified terms dropped); None for a family without pairs
+    gm = {}
+    for fam in ('pixel', 'latent'):
+        pp = [q for q in pairs if q['family'] == fam]
+        if not pp:
+            gm[fam] = None
+            continue
+        y = np.log([q['gamma'] for q in pp])
+        cols = [np.ones(len(pp))]
+        names = ['1']
+        if len({q['N'] for q in pp}) >= 2 and len(pp) >= 2:
+            cols.append(np.log([q['N'] for q in pp])); names.append('logN')
+        if len({round(q['epochs']) for q in pp}) >= 2 and len(pp) >= 4 and len(cols) == 2:
+            cols.append(np.log([q['T'] for q in pp])); names.append('logT')
+        X = np.stack(cols, 1)
+        coef, *_ = np.linalg.lstsq(X, y, rcond=None)
+        gm[fam] = dict(zip(names, coef))
+    return gm
+
+def gamma_of(gm, fam, N, T):
+    c = gm.get(fam) if gm else None
+    if not c:
+        return 1.0
+    v = c['1'] + c.get('logN', 0.0) * np.log(N) + c.get('logT', 0.0) * np.log(T)
+    return float(min(1.0, np.exp(v)))
+
+def adjust(pts, gm):
+    return [dict(p, fid_raw=p.get('fid_raw', p['fid']), fid=(FLOOR + gamma_of(gm, p['family'], p['N'], p['T']) * (p['fid'] - FLOOR)) if p['fid'] > FLOOR else p['fid'])
+            for p in pts]
+
+DPAIRS = [] if args.no_decay else decay_pairs()
+GM = fit_gamma(DPAIRS) if DPAIRS else None
+if DPAIRS:
+    print(f"  lr-decay adjustment from {len(DPAIRS)} decay branches (gamma = (decayed - {FLOOR10K}) / (constant - {FLOOR10K}), FID-10K at matched steps):")
+    for q in DPAIRS:
+        print(f"    {q['name']:<34} {q['family']:<6} epoch {q['epochs']:5.0f}: constant {q['constant']:.2f} -> decayed {q['decayed']:.2f} (FID-10K), gamma {q['gamma']:.3f}"
+              f"{'  [' + q['how'] + ']' if q.get('how') and q['how'] != 'measured' else ''}"
+              f" (model {gamma_of(GM, q['family'], q['N'], q['T']):.3f})")
+    for fam, c in GM.items():
+        print(f"    {fam}: log gamma = " + (' + '.join(f'{v:.3f} {k}' for k, v in c.items()) if c else 'no branches (gamma = 1)'))
+    points[:] = adjust(points, GM)
+elif not args.no_decay:
+    print("  no decay branches found: constant-lr curves fitted as measured (they understate what a decayed run reaches)")
 
 def hinge(x, s=0.5): # smooth max(0, x)
     return s * np.logaddexp(0.0, x / s)
@@ -341,11 +447,16 @@ if ready:
     rng = np.random.default_rng(0)
     by_run = {f: sorted({p['run'] for p in points if p['family'] == f}) for f in fits}
     boots = []
+    raw_pts = [dict(p, fid=p.get('fid_raw', p['fid'])) for p in points]
     for _ in range(args.bootstrap):
         bf = {}
+        bpts = points
+        if DPAIRS: # the decay pairs resampled too: gamma's uncertainty reaches the forecast
+            bpairs = [DPAIRS[i] for i in rng.integers(0, len(DPAIRS), len(DPAIRS))]
+            bpts = adjust(raw_pts, fit_gamma(bpairs))
         for f in fits:
             pick = rng.choice(by_run[f], size=len(by_run[f]), replace=True)
-            pts = [p for r_ in pick for p in points if p['run'] == r_]
+            pts = [p for r_ in pick for p in bpts if p['run'] == r_]
             if len(pts) >= 8:
                 bf[f] = fit(pts, inits=[fits[f]])[0]
         tsel = []
@@ -589,11 +700,17 @@ try:
                         a.plot([p['C'] for p in sel], [p['fid'] for p in sel], ls='none', marker=w_mark[w], ms=5.5, mew=1.2,
                                color=shade, mfc='none' if hollow else shade, mec=shade if hollow else ps.SURFACE, alpha=0.9,
                                label=f"{fam} {wnames.get(w, f'W{w}')}" + (f' (DiTo-{tz})' if fam == 'latent' and tz else ''))
+                if DPAIRS and float(frac) == 1.0: # the measured decay branches (their decayed FID at the branch end's total compute)
+                    dp = [q for q in DPAIRS if q['family'] == fam]
+                    xs_ = [next((pp['C'] for pp in sorted(points, key=lambda z: abs(z['T'] - q['T'])) if pp['run'] == re.match(r'(cool|br)_(.+)_e\d+$', q['name']).group(2)), None) for q in dp]
+                    sel_ = [(x, q['decayed']) for x, q in zip(xs_, dp) if x]
+                    if sel_:
+                        a.plot(*zip(*sel_), ls='none', marker='*', ms=11, color=ramp[fam](0.9), mec=ps.INK, mew=0.6, label=f'{fam} decay branches (measured)')
                 cur = [(r_['C'], r_[fam]['fid']) for r_ in out['frontier'][frac]['allocation'] if r_[fam]]
                 if cur:
                     a.plot(*zip(*cur), color=col[fam], lw=2, label=f'{fam} envelope (fit)')
             a.set_xscale('log'); a.set_yscale('log')
-            ps.style_axis(a, 'total training compute (PFLOPs: tokenizer + encoding + generator)', 'guided FID-2K', f"data {float(frac):g}")
+            ps.style_axis(a, 'total training compute (PFLOPs: tokenizer + encoding + generator)', 'guided FID-2K' + ('' if not DPAIRS else ' (lr-decay adjusted)'), f"data {float(frac):g}")
             a.legend(fontsize=6.5, frameon=False, labelcolor=ps.INK_2, ncol=2)
         fig.tight_layout()
         fig.savefig(os.path.join(args.study, 'frontier.png'), dpi=130, facecolor=ps.SURFACE)
