@@ -206,6 +206,35 @@ fid50k() { # id family: fresh FID-50K at the final choice (seed 2)
     if [ "$fam" = pixel ]; then eval_one "${id}_50k" "$id" pixel "$it" "$s" 50000 50000 "$dir/eval_50k" "--cfgs=$c --seed=2"
     else eval_one "${id}_50k" "$id" latent "$it" "$s" 50000 50000 "$dir/eval_50k" "--eval_cfgs=$c --seed=2"; fi
 }
+decay_end() { # id family: an lr-decay branch from the run's end (user, 2026-12-16: the constant lr sits on a noise floor; frontier.py's
+               # decay model). Kept checkpoints hold no optimizer state, so the branch starts from the post-hoc EMA 0.02 at the run's last
+               # kept step with a fresh optimizer (validated: 1.4% from a proper decay, pixel B epoch 55 -> 65) and decays the lr linearly
+               # to 0 over 10 epochs. Then FID-10K (EMA 0.02, fresh samples, seed 1, CFG 2/3 x and 1 x the run's final scale) of the branch's
+               # end and of the run's end: frontier.py moves the constant side 10 epochs along the run's own curve (br_<id>_e<E>)
+    local id=$1 fam=$2 dir; dir=$(rdir "$id")
+    local it; it=$(final_iter "$dir")
+    [ -n "$it" ] && [ $(( it % 1251 )) -eq 0 ] || { echo "=== decay_end $id: no full-data final step ($it)"; return 1; }
+    local e=$(( it / 1251 )) end=$(( it + 12510 )); local br=br_${id}_e$e; local bdir; bdir=$(rdir "$br")
+    local c; c=$(awk '{print $2}' "$dir/final_choice.txt") || return 1
+    local cfgs; cfgs=$(python -c "c = float('$c'); print(f'{c * 2 / 3:.3g},{c:.4g}')")
+    local start="--branch_src=$dir --branch_step=$it --branch_std=0.02"
+    [ -e "$bdir/ckpt.pt" ] && start="--init_from=resume"
+    if [ "$fam" = pixel ]; then
+        step "$br" python train_jit.py $PIX_BASE $(cat "$STUDY/args/$id.txt") --epochs=$(( e + 10 )) --eval_every_epochs=10 --converge_tol=0 \
+            --cooldown_from=$it --cooldown_updates=12510 --out_dir="$bdir" $start || return 1
+        step "${br}_dec10k" python eval_jit.py --ckpt="$bdir/ckpt_$end.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
+            --final_num_images=10000 --out_dir="$bdir/eval_dec10k" $GUIDE_INTERVAL --cfgs=$cfgs --seed=1 --plot=False || return 1
+        step "${br}_const10k" python eval_jit.py --ckpt="$dir/ckpt_$it.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
+            --final_num_images=10000 --out_dir="$dir/eval_const10k_e$e" $GUIDE_INTERVAL --cfgs=$cfgs --seed=1 --plot=False
+    else
+        step "$br" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --epochs=$(( e + 10 )) --eval_every_epochs=10 --converge_tol=0 \
+            --cooldown_from=$it --cooldown_updates=12510 --out_dir="$bdir" $start || return 1
+        step "${br}_dec10k" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$bdir" --init_from=resume --eval_phema=0.02 \
+            --eval_at=$end --fid_num_images=10000 --eval_final_images=0 --eval_out_dir="$bdir/eval_dec10k" --eval_cfgs=$cfgs --seed=1 || return 1
+        step "${br}_const10k" python train_latent.py $LAT_BASE $(cat "$STUDY/args/$id.txt") --out_dir="$dir" --init_from=resume --eval_phema=0.02 \
+            --eval_at=$it --fid_num_images=10000 --eval_final_images=0 --eval_out_dir="$dir/eval_const10k_e$e" --eval_cfgs=$cfgs --seed=1
+    fi
+}
 manifest() { # id family width frac tokenizer-ckpt|-: one line per discovery / validation run (frontier.py)
     local m=$STUDY/manifest.jsonl
     grep -q "\"id\": \"$1\"" "$m" 2>/dev/null && return
@@ -751,6 +780,12 @@ for name, run in (('pixel B, epoch 35', sys.argv[1]), ('pixel S, epoch 100', sys
 " "$(rdir b_pixel)" "$(rdir $SW)" | tee "$D/pixel_eval_diag.txt"
 fi
 
+# lr-decay branches where frontier.py's decay model has no measurement (user, 2026-12-16: continue, add the decay to past runs as needed):
+# the pixel widths below S (its pairs span S..B, so W192 / W256 borrow S's gain). Latent cells lie inside the measured latent pairs.
+for r_ in $PW m_pixel_w256_frac1; do # the W192 pixel run (the weight-decay winner, tune_pix_wd4) and the W256 cell
+    [ -d "$(rdir "$r_")" ] && { decay_end "$r_" pixel || true; }
+done
+
 # latent B on a tokenizer larger than DiTo-$TOK_TUNE_SIZE only if that tokenizer pays off at the largest grid width (S): its S-width latent
 # cell's predicted converged guided FID beats DiTo-$TOK_TUNE_SIZE's by more than B_TOK_GAIN (3%; matched cells differed by ~1% at W192 and
 # W256). Otherwise latent B on it would cost ~a day (its 50-step DiTo decoder makes every eval slow) to re-measure a null effect.
@@ -784,6 +819,7 @@ for sys_ in pixel $B_TOKS; do # pixel B, and latent B on each tokenizer that pay
     fi
     fid50k $id $fam
     final_done "$id" && manifest "$id" $fam 768 1 "$tok"
+    final_done "$id" && { decay_end "$id" $fam || true; } # B at its end, decayed (the decay model's largest N)
 done
 step study_b_validation python -c "
 import json, glob, os, sys, numpy as np
@@ -867,4 +903,5 @@ if [ "$RUN_L" = 1 ]; then
     tok=$(tok_last $(echo $TOK_SIZES | awk '{print $NF}') 1) # the largest tokenizer size
     train_gen l_full latent $LFLAGS --gradient_accumulation_steps=2 $(length_flags 1) $(recipe latent 1 1024) --vae=dito:$tok && fid50k l_full latent
 fi
+touch runs/queue_logs/study.finished # box 1's keepalive stops here (FIN=study.finished)
 echo "=== $(date '+%F %T') study done (or waiting on the steps above); results: $STUDY/frontier.json, frontier.png, ledger.csv, b_validation.json"

@@ -182,11 +182,13 @@ def decay_pairs():
         kind, src, e0 = m_.group(1), os.path.join(rd, m_.group(2)), int(m_.group(3)); e_end = e0 + 10
         if not os.path.exists(os.path.join(src, 'config.json')):
             continue
+        f_const, how = None, ''
         if kind == 'br':
             f_dec, f_const, how = best10k(os.path.join(d, 'eval_dec10k')), best10k(os.path.join(src, f'eval_const10k_e{e_end}')), 'measured'
-        else:
-            f_dec = best10k(os.path.join(d, 'eval_diag_cfg'))
-            f0 = best10k(os.path.join(src, 'eval_diag_ema_resume')) or best10k(os.path.join(src, 'eval_diag_before'))
+        if f_const is None: # cool_ branches, and br_ branches from a run's end (study.sh decay_end): the constant side measured at E
+            f_dec = best10k(os.path.join(d, 'eval_dec10k' if kind == 'br' else 'eval_diag_cfg'))
+            f0 = (best10k(os.path.join(src, f'eval_const10k_e{e0}')) if kind == 'br' else
+                  best10k(os.path.join(src, 'eval_diag_ema_resume')) or best10k(os.path.join(src, 'eval_diag_before')))
             g0, g1 = curve_at(src, e0), curve_at(src, e_end)
             f_const = (FLOOR10K + (f0 - FLOOR10K) * min(1.0, (g1 - FLOOR) / (g0 - FLOOR))) if None not in (f0, g0, g1) and g0 > FLOOR and g1 > FLOOR else None
             how = f'10K at {e0} = {f0:.2f}, moved by in-loop {g0:.2f}->{g1:.2f}' if f_const else ''
