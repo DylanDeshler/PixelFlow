@@ -55,7 +55,7 @@ for path in args[1:] if adam else args:
     d = (te[1:] - te[:-1]).norm(dim=1) / (t[1] - t[0]) / te.norm(dim=1).mean()
     tm = (t[1:] + t[:-1]) / 2
     reg = lambda lo, hi: d[(tm >= lo) & (tm <= hi)].median().item()
-    blocks = sorted({int(k.split('blocks.')[1].split('.')[0]) for k in sd if 'adaLN_modulation.1.weight' in k})
+    blocks = sorted({int(k.split('blocks.')[1].split('.')[0]) for k in sd if 'blocks.' in k and 'adaLN_modulation.1.weight' in k})
     Y = sd[p + 'y_embedder.embedding_table.weight'].double()[:1000].mean(0)
     sens = []
     for b in (blocks[0], blocks[len(blocks) // 2], blocks[-1]):
