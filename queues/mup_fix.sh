@@ -95,19 +95,22 @@ for e in (25, 40, 55):
         f"{best(f'{i}/eval_const10k_e{e + 10}_s0.02'):.2f} -> {best(f'br_{i}_e{e}/eval_dec10k_s0.02'):.2f}" for i in ids))
 PY
 }
-pixB_test mupfix_pixB_ic "--in_context_len=32 --batch_size=512 --gradient_accumulation_steps=2" || exit 1 # (32 extra tokens from block 4: 2 x 512 for memory, same effective batch)
-pixB_report mupfix_pixB_ic
 # timestep-MLP collapse at B (tmlp_probe.py, 2026-12-17): dead first-layer units 8 / 18 / 52 / 74 / 82% at epochs 20 / 35 / 50 / 65 / 100
 # (S: 8 / 8 / 9 / 9 / 18%), AdamW sqrt(v) < eps on 72% of mlp.0. With t in [0, 1] every sinusoid phase is <= 1 rad (most cos features ~1
-# at all t). Test: t x 1000 into the embedder (DiT's convention), KV prefix + spectral rule, to epoch 35 with the epoch-25 decay branch;
-# compare with mupfix_pixB (same settings, t in [0, 1]) at matched epochs and with the probe
-pixB_test mupfix_pixB_t1000 "--kv_prefix_len=32 --kv_prefix_class_tokens=True --t_scale=1000" 35 25 || exit 1
-python tmlp_probe.py "$(rdir mupfix_pixB_t1000)"/ckpt_{25020,43785}.pt "$(rdir b_pixel)"/ckpt_{25020,43785}.pt 2>&1 | tee "$STUDY/decisions/mupfix_pixB_t1000.txt"
-pixB_test mupfix_pixB "--kv_prefix_len=32 --kv_prefix_class_tokens=True" || exit 1
-pixB_report mupfix_pixB_ic mupfix_pixB
-python tmlp_probe.py "$(rdir mupfix_pixB)"/ckpt_{25020,43785,62550,81315}.pt "$(rdir mupfix_pixB_t1000)"/ckpt_{25020,43785}.pt 2>&1 \
-    | tee -a "$STUDY/decisions/mupfix_pixB_t1000.txt"
-python weight_norms.py "$(rdir b_pixel)/ckpt_81315.pt" "$(rdir mupfix_pixB)/ckpt_81315.pt" "$(rdir tune_pix_wd4)/ckpt_81315.pt" 2>&1 | tee -a "$STUDY/decisions/mupfix_pixB.txt"
+# at all t). Timestep experiments first (user, 2026-12-17; the in-context arm only if needed: RUN_IC=1): t x 1000 into the embedder (DiT's
+# convention), then the same run with t in [0, 1] as the control; KV prefix + spectral rule, each to epoch 35 with the epoch-25 decay branch.
+# Each eval logs train_jit.py's timestep stats (tmlp/*: pre-activation quantiles, dead units, t_emb variance over t, t vs class variance, adaLN
+# t / class variance) and val/guided_cfg; train_log.jsonl the update ratios of t_embedder.mlp0 / mlp2 every 100 steps
+KV="--kv_prefix_len=32 --kv_prefix_class_tokens=True"
+pixB_test mupfix_pixB_t1000 "$KV --t_scale=1000" 35 25 || exit 1
+pixB_test mupfix_pixB "$KV" 35 25 || exit 1
+pixB_report mupfix_pixB_t1000 mupfix_pixB
+python tmlp_probe.py "$(rdir mupfix_pixB_t1000)"/ckpt_{25020,43785}.pt "$(rdir mupfix_pixB)"/ckpt_{25020,43785}.pt "$(rdir b_pixel)"/ckpt_{25020,43785}.pt 2>&1 \
+    | tee "$STUDY/decisions/mupfix_pixB_t1000.txt"
+if [ "${RUN_IC:-0}" = 1 ]; then
+    pixB_test mupfix_pixB_ic "--in_context_len=32 --batch_size=512 --gradient_accumulation_steps=2" || exit 1 # (32 extra tokens from block 4: 2 x 512 for memory)
+    pixB_report mupfix_pixB_ic mupfix_pixB
+fi
 
 # latent S-width on DiTo-S (m_S_w384_frac1's settings)
 step mupfix_latS python train_latent.py $LAT_BASE $(cat "$STUDY/args/m_S_w384_frac1.txt") --mup_muon=spectral --epochs=100 --eval_every_epochs=5 $SETTLE \

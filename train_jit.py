@@ -1186,6 +1186,16 @@ def evaluate(step):
     global eval_timer
     eval_timer = timer = EvalTimer(f'eval at iter {step}')
     log, images, record = {}, {}, {}
+    if hasattr(denoiser.net, 't_embedder') and hasattr(denoiser.net, 'y_embedder'):
+        try: # the timestep MLP's health on the training weights (diagnostics.timestep_stats); never stops training
+            ts_ = diag_lib.timestep_stats(denoiser.net)
+            log.update(ts_)
+            print('timestep MLP: pre-activation p5/p50/p95 {:.2f}/{:.2f}/{:.2f}, < -5 {:.3f}, dead {:.3f}; t_emb var over t {:.3g} (rel {:.3f}, '
+                  'eff. rank {:.2f}), / y_emb var over classes {:.3g}; middle adaLN var t / var y {:.3g}'.format(
+                      ts_['tmlp/pre_p05'], ts_['tmlp/pre_p50'], ts_['tmlp/pre_p95'], ts_['tmlp/sat5'], ts_['tmlp/dead'], ts_['tmlp/temb_var_t'],
+                      ts_['tmlp/temb_var_t_rel'], ts_['tmlp/temb_eff_rank'], ts_['tmlp/var_t_over_var_y'], ts_.get('tmlp/adaln_mid_var_t_over_var_y', float('nan'))))
+        except Exception as e:
+            print(f"warning: timestep stats failed ({type(e).__name__}: {e})")
     for split, (xs, ys) in loss_sets.items():
         log[f'eval/{split}_loss'] = estimate_loss(xs, ys, desc=f'eval loss, {split}')
     timer.lap('val loss')

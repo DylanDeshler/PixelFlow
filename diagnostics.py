@@ -684,6 +684,8 @@ def param_group(name):
     parts = name.split('.')
     if parts[0] == 'net':
         parts = parts[1:]
+    if parts[0] == 't_embedder' and len(parts) > 2: # the timestep MLP's two layers separately (t_embedder.mlp.0 / mlp.2)
+        return f"t_embedder.mlp{parts[2]}"
     if parts[0] == 'blocks':
         sub = 'adaLN' if parts[2] in ('adaLN_modulation', 'scale_shift_table') else parts[2] if parts[2] in ('attn', 'mlp') else 'norm'
         return f"blocks.{int(parts[1]):02d}.{sub}"
@@ -831,3 +833,38 @@ def probe_heatmap(probes, blocks, ts, title, path):
     fig.savefig(path, dpi=120)
     plt.close(fig)
     return path
+
+# -----------------------------------------------------------------------------
+# timestep conditioning health (2026-12-17: pixel B's timestep MLP goes mostly dead between epochs 35 and 65)
+
+@torch.no_grad()
+def timestep_stats(net, n_t=201):
+    """
+    Scalars for the timestep MLP and how much the conditioning varies with t vs with the class, on the weights as they are:
+    first-layer pre-activation quantiles over a t grid, the fraction < -5 and of units dead at every t (< -4), the variance of
+    t_emb over t (absolute, relative to |t_emb|^2, its participation ratio), the t_emb-over-t vs y_emb-over-classes variance ratio,
+    and the same ratio for the middle block's adaLN modulation (over t at the mean class embedding vs over classes at t = 0.5).
+    """
+    te, dev = net.t_embedder, next(net.parameters()).device
+    t = torch.linspace(0, 1, n_t, device=dev)
+    scale = getattr(te, 't_scale', 1.0)
+    f = te.timestep_embedding(t * scale, te.frequency_embedding_size)
+    h = te.mlp[0](f).float()
+    e = te(t).float()
+    q = torch.quantile(h.flatten()[:: max(1, h.numel() // 200000)], torch.tensor([0.05, 0.25, 0.5, 0.75, 0.95], device=dev))
+    ec = e - e.mean(0)
+    s = torch.linalg.svdvals(ec)
+    var_t = ec.pow(2).sum(1).mean()
+    Y = net.y_embedder.embedding_table.weight[: net.num_classes].float()
+    var_y = (Y - Y.mean(0)).pow(2).sum(1).mean()
+    out = {'tmlp/pre_p05': q[0], 'tmlp/pre_p25': q[1], 'tmlp/pre_p50': q[2], 'tmlp/pre_p75': q[3], 'tmlp/pre_p95': q[4],
+           'tmlp/sat5': (h < -5).float().mean(), 'tmlp/dead': (h.max(0).values < -4).float().mean(),
+           'tmlp/temb_var_t': var_t, 'tmlp/temb_var_t_rel': var_t / e.pow(2).sum(1).mean(),
+           'tmlp/temb_eff_rank': s.pow(2).sum() ** 2 / s.pow(4).sum(), 'tmlp/var_t_over_var_y': var_t / var_y}
+    blocks = getattr(net, 'blocks', None)
+    if blocks is not None and hasattr(blocks[len(blocks) // 2], 'adaLN_modulation'):
+        ada = blocks[len(blocks) // 2].adaLN_modulation
+        dt = ada(e + Y.mean(0)).float()
+        dy = ada(te(torch.full((1,), 0.5, device=dev)).float() + Y).float()
+        out['tmlp/adaln_mid_var_t_over_var_y'] = (dt - dt.mean(0)).pow(2).sum(1).mean() / (dy - dy.mean(0)).pow(2).sum(1).mean()
+    return {k: float(v) for k, v in out.items()}
