@@ -24,7 +24,7 @@ for path in args[1:] if adam else args:
         sd = c['model']
         p = next(k for k in sd if k.endswith('t_embedder.mlp.0.weight'))[:-len('t_embedder.mlp.0.weight')]
         w0, w2 = sd[p + 't_embedder.mlp.0.weight'].shape, sd[p + 't_embedder.mlp.2.weight'].shape
-        states = opt['optimizers'][-1] if isinstance(opt, dict) and 'optimizers' in opt else (opt[-1] if isinstance(opt, list) else opt)
+        states = opt['combined'][-1] if isinstance(opt, dict) and 'combined' in opt else opt # CombinedOptimizer: [Muon, AdamW]
         st, groups = states['state'], states['param_groups']
         found = {}
         for g in groups:
