@@ -55,4 +55,33 @@ compare m_S_w384_frac1 mupfix_latS | tee "$STUDY/decisions/mupfix_latS.txt"
 it=$(last_kept "$(rdir mupfix_latS)")
 python weight_norms.py "$(rdir tune_lat_lr0.00113)/ckpt_$it.pt" "$(rdir m_S_w384_frac1)/ckpt_$it.pt" "$(rdir mupfix_latS)/ckpt_$it.pt" 2>&1 \
     | tee -a "$STUDY/decisions/mupfix_latS.txt"
+# pixel B under the spectral rule: does its decayed FID keep improving past epoch 55? (old rule: decayed 11.51 / 10.77 / 10.11 at
+# epochs 35 / 50 / 65, then 10.20 at 110). The constant run to epoch 65 (b_pixel's settings), decay branches from 25, 40, 55 (10 epochs,
+# linear to 0, from post-hoc EMA 0.02, fresh optimizer), FID-10K of each branch end and of the constant run at the same step
+step mupfix_pixB python train_jit.py $PIX_BASE $(cat "$STUDY/args/b_pixel.txt") --mup_muon=spectral --max_updates=81315 \
+    --out_dir="$(rdir mupfix_pixB)" || exit 1
+echo "$(cat "$STUDY/args/b_pixel.txt") --mup_muon=spectral" > "$STUDY/args/mupfix_pixB.txt"
+for e in 25 40 55; do
+    it=$(( e * 1251 )); end=$(( it + 12510 )); br=br_mupfix_pixB_e$e; bd=$(rdir $br)
+    start="--branch_src=$(rdir mupfix_pixB) --branch_step=$it --branch_std=0.02"; [ -e "$bd/ckpt.pt" ] && start="--init_from=resume"
+    step $br python train_jit.py $PIX_BASE $(cat "$STUDY/args/mupfix_pixB.txt") --epochs=$(( e + 10 )) --eval_every_epochs=10 --converge_tol=0 \
+        --cooldown_from=$it --cooldown_updates=12510 --out_dir="$bd" $start || exit 1
+    step ${br}_dec10k python eval_jit.py --ckpt="$bd/ckpt_$end.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
+        --final_num_images=10000 --out_dir="$bd/eval_dec10k_s0.02" --interval_min=0.1 --interval_max=1.0 --cfgs=3.0,4.0,6.0 --seed=1 --plot=False || exit 1
+    step ${br}_const10k python eval_jit.py --ckpt="$(rdir mupfix_pixB)/ckpt_$end.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
+        --final_num_images=10000 --out_dir="$(rdir mupfix_pixB)/eval_const10k_e$(( e + 10 ))_s0.02" --interval_min=0.1 --interval_max=1.0 --cfgs=3.0,4.0,6.0 --seed=1 --plot=False || exit 1
+done
+python - "$STUDY" <<'PY' | tee "$STUDY/decisions/mupfix_pixB.txt"
+import sys, glob, json
+st = sys.argv[1]
+def best(d):
+    fs = sorted(glob.glob(f'{st}/runs/{d}/eval_*.json'))
+    return min(json.load(open(fs[-1]))['fid'].values()) if fs else float('nan')
+old = {35: (12.69, 11.51), 50: (12.90, 10.77), 65: (12.23, 10.11)} # old rule (65: constant projected from epoch 55)
+print('>>> pixel B, FID-10K at EMA 0.02: constant -> decayed, old rule | spectral rule')
+for e in (25, 40, 55):
+    c, d = best(f'mupfix_pixB/eval_const10k_e{e + 10}_s0.02'), best(f'br_mupfix_pixB_e{e}/eval_dec10k_s0.02')
+    print(f'    epoch {e + 10}: {old[e + 10][0]:.2f} -> {old[e + 10][1]:.2f} | {c:.2f} -> {d:.2f}')
+PY
+python weight_norms.py "$(rdir b_pixel)/ckpt_81315.pt" "$(rdir mupfix_pixB)/ckpt_81315.pt" "$(rdir tune_pix_wd4)/ckpt_81315.pt" 2>&1 | tee -a "$STUDY/decisions/mupfix_pixB.txt"
 echo "validation done: see $STUDY/decisions/mupfix_*.txt" > "$Q/muon_val.finished"
