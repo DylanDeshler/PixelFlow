@@ -112,6 +112,7 @@ branch_std = 0.02
 cooldown_from = -1 # >= 0: from this update on, the lr decays linearly to 0 over cooldown_updates (as train_jit.py: a warmup-stable-decay
 cooldown_updates = 0 # cooldown branched from a constant-lr run's checkpoint)
 mup_base_width = 0 # muP-style width transfer, as train_jit.py (0 = off): fan-in-scaled matrices lr x base / width, wd x width / base
+mup_muon = 'spectral' # the Muon matrices' width rule, as train_jit.py: 'spectral' = lr x sqrt(base / width), wd x sqrt(width / base); 'adam' = before 2026-12-17
 aux_lr_mult = 1.0 # with Muon: the AdamW groups' lr (embeddings incl. the class-prefix table, patch embedding, readout, norms, biases) = lr x this
 phema_stds = '' # post-hoc EMA (phema.py): power-function EMAs to track, e.g. '0.05,0.10', snapshotted every epoch and at the milestones
 phema_dtype = 'float32'
@@ -223,7 +224,7 @@ if not out_dir: # pixel runs' naming (jit_common's short tokens); size in the mo
     changed = [_name_token(k, v) for k, v in config.items()
                if k not in tuple(ARCH) + ('vae', 'data_dir', 'latent_dir', 'runs_root', 'out_dir', 'init_from', 'recipe', 'epochs', 'eval_every_epochs',
                             'save_every_epochs', 'log_interval', 'device', 'dtype', 'compile', 'decode', 'attn_res_chunk', 'gen_batch_size',
-                            'fid_num_images', 'fid_cfg', 'fd_dino', 'eval_cfgs', 'eval_ckpt', 'eval_phema', 'eval_at', 'cfg_search', 'cfg_search_start', 'mup_base_width', 'eval_final_images', 'eval_out_dir', 'keep_ckpt_every_epochs', 'gradient_accumulation_steps', 'max_updates', 'budget_pflops', 'budget_keep', 'phema_stds', 'phema_dtype', 'phema_every_epochs', 'cooldown_from', 'cooldown_updates', 'branch_src', 'branch_step', 'branch_std', 'keep_ckpt_at_eval', 'converge_tol', 'converge_window', 'converge_patience', 'converge_min_epochs', 'guided_eval', 'guided_eval_images', 'guided_eval_std', 'settle_target_epochs', 'settle_tol', 'settle_patience', 'settle_min_epochs', 'settle_max_epochs', 'settle_kill', 'fid_interval_min', 'fid_interval_max', 'num_sampling_steps', 'probe_blocks',
+                            'fid_num_images', 'fid_cfg', 'fd_dino', 'mup_muon', 'eval_cfgs', 'eval_ckpt', 'eval_phema', 'eval_at', 'cfg_search', 'cfg_search_start', 'mup_base_width', 'eval_final_images', 'eval_out_dir', 'keep_ckpt_every_epochs', 'gradient_accumulation_steps', 'max_updates', 'budget_pflops', 'budget_keep', 'phema_stds', 'phema_dtype', 'phema_every_epochs', 'cooldown_from', 'cooldown_updates', 'branch_src', 'branch_step', 'branch_std', 'keep_ckpt_at_eval', 'converge_tol', 'converge_window', 'converge_patience', 'converge_min_epochs', 'guided_eval', 'guided_eval_images', 'guided_eval_std', 'settle_target_epochs', 'settle_tol', 'settle_patience', 'settle_min_epochs', 'settle_max_epochs', 'settle_kill', 'fid_interval_min', 'fid_interval_max', 'num_sampling_steps', 'probe_blocks',
                             'probe_ts', 'probe_train_images', 'probe_val_images', 'eval_loss_images', 'seed') # (evaluation / system settings)
                and v != dict(_defaults, **RECIPES[recipe])[k]] # settings that differ from the recipe's (or the script's) values
     out_dir = os.path.join(runs_root, dataset, model_dir, '_'.join([recipe] + changed))
@@ -384,7 +385,9 @@ for n, p in net.named_parameters():
         (no_decay if p.ndim == 1 or n.endswith('.bias') or 'scale_shift_table' in n else decay).append(p)
 weighter_params = list(loss_weighter.parameters()) if loss_weighter is not None else [] # own group, as train_jit.py
 aux_lr = lr * (aux_lr_mult if optimizer_type == 'muon' else 1.0)
-mup_m = (mup_base_width / hidden_size) if mup_base_width > 0 else 1.0
+mup_m = (mup_base_width / hidden_size) if mup_base_width > 0 else 1.0 # AdamW's muP rule (the AdamW groups)
+assert mup_muon in ('spectral', 'adam'), f"mup_muon must be 'spectral' or 'adam', got {mup_muon}"
+mup_mu = mup_m ** 0.5 if mup_muon == 'spectral' else mup_m # the Muon matrices (train_jit.py's mup_muon)
 _names = {id(p): n for n, p in net.named_parameters()}
 def _mup_mult(p): # as train_jit.py: muP's Adam rule for matrices whose fan-in grows with width
     n = _names.get(id(p), '')
@@ -400,10 +403,10 @@ adamw = torch.optim.AdamW([{'params': no_decay, 'weight_decay': 0.0, 'peak_lr': 
                           + ([{'params': weighter_params, 'weight_decay': 0.0, 'peak_lr': lr * loss_weight_lr_mult, 'lr': lr * loss_weight_lr_mult}] if weighter_params else []),
                           lr=lr, betas=(beta1, beta2), fused=device_type == 'cuda')
 if optimizer_type == 'muon':
-    muon = Muon([{'params': ps, 'split': k, 'peak_lr': lr * mup_m, 'lr': lr * mup_m, 'weight_decay': weight_decay / mup_m} for k, ps in sorted(muon_params.items())],
+    muon = Muon([{'params': ps, 'split': k, 'peak_lr': lr * mup_mu, 'lr': lr * mup_mu, 'weight_decay': weight_decay / mup_mu} for k, ps in sorted(muon_params.items())],
                 lr=lr, momentum=muon_momentum, weight_decay=weight_decay, adjust_lr='match_rms_adamw')
     if mup_m != 1.0:
-        print(f"muP width transfer: base width {mup_base_width}, this width {hidden_size}: fan-in-scaled matrices lr x {mup_m:.3g}, weight decay x {1 / mup_m:.3g}")
+        print(f"muP width transfer: base width {mup_base_width}, this width {hidden_size}: Muon matrices ({mup_muon}) lr x {mup_mu:.3g}, weight decay x {1 / mup_mu:.3g}; AdamW fan-in-scaled matrices lr x {mup_m:.3g}")
     optimizer = CombinedOptimizer([muon, adamw])
 else:
     optimizer = adamw

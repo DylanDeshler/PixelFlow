@@ -272,6 +272,12 @@ blr = 2e-4 # base lr per 1024 images
 # its weight decay x width / base (lr x wd, the averaging timescale, unchanged); embeddings, the class / in-context tables, the
 # pixel input projection, biases and gains keep theirs. At width = base every multiplier is 1 (runs tuned there are unchanged)
 mup_base_width = 0 # 0 = off
+mup_muon = 'spectral' # the Muon matrices' width rule. 'spectral' (2026-12-17): lr x sqrt(base / width), weight decay x sqrt(width / base)
+                      # (lr x wd fixed). match_rms Muon's update 0.2 sqrt(max(A, B)) O is full-rank, so its spectral norm grows as
+                      # sqrt(width) x lr; the spectral muP condition (update spectral norm ~ sqrt(fan_out / fan_in), width-independent)
+                      # then needs lr ~ 1 / sqrt(width). 'adam' = AdamW's muP rule (lr x base / width) as used before 2026-12-17: it
+                      # shrank the hidden weights by ~1/sqrt(2) per width doubling (measured: qkv RMS x sqrt(fan_in) 2.35 / 1.59 / 1.08
+                      # at W192 / S / B). The AdamW groups keep muP's Adam rules either way (their updates are effectively low-rank)
 mup_base_bottleneck = 0 # the base width's bottleneck (0 = this run's: no bottleneck rescaling)
 aux_lr_mult = 1.0 # with Muon: the AdamW groups' lr (embeddings incl. the class-prefix table, patch embedding, readout, norms, biases) = lr x this
 lr_schedule = 'constant' # 'constant' or 'cosine'
@@ -833,7 +839,9 @@ for name, p in trainable:
 # every group stores its peak lr; the schedule scales all of them by the same factor
 aux_lr = lr * (aux_lr_mult if optimizer_type == 'muon' else 1.0)
 width_ = denoiser.net.hidden_size
-mup_m = (mup_base_width / width_) if mup_base_width > 0 else 1.0 # the hidden-layer multiplier
+mup_m = (mup_base_width / width_) if mup_base_width > 0 else 1.0 # the hidden-layer multiplier (AdamW's muP rule)
+assert mup_muon in ('spectral', 'adam'), f"mup_muon must be 'spectral' or 'adam', got {mup_muon}"
+mup_mu = mup_m ** 0.5 if mup_muon == 'spectral' else mup_m # the Muon matrices' multiplier
 bn_ = arch.get('bottleneck_dim') or 0
 mup_bn = (mup_base_bottleneck / bn_) if (mup_base_width > 0 and mup_base_bottleneck and bn_) else 1.0
 _names = {id(p): n for n, p in trainable}
@@ -861,11 +869,11 @@ if optimizer_type == 'muon':
     assert muon_adjust_lr in ('match_rms_adamw', 'original'), f"muon_adjust_lr must be 'match_rms_adamw' or 'original', got {muon_adjust_lr}"
     # Moonshot's scaling reuses the AdamW lr and weight decay; the original recipe has its own
     peak_muon_lr, muon_wd = (lr, weight_decay) if muon_adjust_lr == 'match_rms_adamw' else (muon_lr, muon_weight_decay)
-    muon = Muon([{'params': ps, 'split': k, 'peak_lr': peak_muon_lr * mup_m, 'lr': peak_muon_lr * mup_m, 'weight_decay': muon_wd / mup_m}
+    muon = Muon([{'params': ps, 'split': k, 'peak_lr': peak_muon_lr * mup_mu, 'lr': peak_muon_lr * mup_mu, 'weight_decay': muon_wd / mup_mu}
                  for k, ps in sorted(muon_params.items())],
                 lr=peak_muon_lr, momentum=muon_momentum, weight_decay=muon_wd, ns_steps=muon_ns_steps, adjust_lr=muon_adjust_lr)
     if mup_m != 1.0 or mup_bn != 1.0:
-        print(f"muP width transfer: base width {mup_base_width}, this width {width_}: hidden matrices lr x {mup_m:.3g}, weight decay x {1 / mup_m:.3g}"
+        print(f"muP width transfer: base width {mup_base_width}, this width {width_}: Muon matrices ({mup_muon}) lr x {mup_mu:.3g}, weight decay x {1 / mup_mu:.3g}"
               + (f"; bottleneck projection lr x {mup_bn:.3g}" if mup_bn != 1.0 else '') + f"; AdamW groups by multiplier: "
               + ', '.join(f'x{m:.3g}: {sum(p.numel() for p in ps) / 1e6:.2f}M' for m, ps in sorted(decay_groups.items())))
     optimizer = CombinedOptimizer([muon, adamw])
