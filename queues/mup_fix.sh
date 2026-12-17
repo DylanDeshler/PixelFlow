@@ -64,12 +64,13 @@ python weight_norms.py "$(rdir tune_pix_wd4)/ckpt_81315.pt" "$(rdir tune_pixS_bn
 # prefix: decayed 11.51 / 10.77 / 10.11 at epochs 35 / 50 / 65, then 10.20 at 110. Each arm: the constant run to epoch 65 (b_pixel's
 # settings otherwise), decay branches from 25, 40, 55 (10 epochs, linear to 0, from post-hoc EMA 0.02, fresh optimizer), FID-10K of
 # each branch end and of the constant run at the same step (CFG 3 / 4 / 6, EMA 0.02)
-pixB_test() { # id conditioning-flags
-    local id=$1 cond=$2 e it end br bd start
+pixB_test() { # id conditioning-flags [last-epoch (65)] [branch epochs ("25 40 55")]
+    local id=$1 cond=$2 last=${3:-65} brs=${4:-25 40 55} e it end br bd start
     local base; base=$(sed -e 's/--kv_prefix_len=[^ ]*//' -e 's/--kv_prefix_class_tokens=[^ ]*//' "$STUDY/args/b_pixel.txt")
     echo "$base $cond --mup_muon=spectral" > "$STUDY/args/$id.txt"
-    step $id python train_jit.py $PIX_BASE $(cat "$STUDY/args/$id.txt") --max_updates=81315 --out_dir="$(rdir $id)" || return 1
-    for e in 25 40 55; do
+    local res=""; [ -e "$(rdir $id)/ckpt.pt" ] && res="--init_from=resume" # (a restarted queue continues the run)
+    step $id python train_jit.py $PIX_BASE $(cat "$STUDY/args/$id.txt") --max_updates=$(( last * 1251 )) --out_dir="$(rdir $id)" $res || return 1
+    for e in $brs; do
         it=$(( e * 1251 )); end=$(( it + 12510 )); br=br_${id}_e$e; bd=$(rdir $br)
         start="--branch_src=$(rdir $id) --branch_step=$it --branch_std=0.02"; [ -e "$bd/ckpt.pt" ] && start="--init_from=resume"
         step $br python train_jit.py $PIX_BASE $(cat "$STUDY/args/$id.txt") --epochs=$(( e + 10 )) --eval_every_epochs=10 --converge_tol=0 \
@@ -96,8 +97,16 @@ PY
 }
 pixB_test mupfix_pixB_ic "--in_context_len=32 --batch_size=512 --gradient_accumulation_steps=2" || exit 1 # (32 extra tokens from block 4: 2 x 512 for memory, same effective batch)
 pixB_report mupfix_pixB_ic
+# timestep-MLP collapse at B (tmlp_probe.py, 2026-12-17): dead first-layer units 8 / 18 / 52 / 74 / 82% at epochs 20 / 35 / 50 / 65 / 100
+# (S: 8 / 8 / 9 / 9 / 18%), AdamW sqrt(v) < eps on 72% of mlp.0. With t in [0, 1] every sinusoid phase is <= 1 rad (most cos features ~1
+# at all t). Test: t x 1000 into the embedder (DiT's convention), KV prefix + spectral rule, to epoch 35 with the epoch-25 decay branch;
+# compare with mupfix_pixB (same settings, t in [0, 1]) at matched epochs and with the probe
+pixB_test mupfix_pixB_t1000 "--kv_prefix_len=32 --kv_prefix_class_tokens=True --t_scale=1000" 35 25 || exit 1
+python tmlp_probe.py "$(rdir mupfix_pixB_t1000)"/ckpt_{25020,43785}.pt "$(rdir b_pixel)"/ckpt_{25020,43785}.pt 2>&1 | tee "$STUDY/decisions/mupfix_pixB_t1000.txt"
 pixB_test mupfix_pixB "--kv_prefix_len=32 --kv_prefix_class_tokens=True" || exit 1
 pixB_report mupfix_pixB_ic mupfix_pixB
+python tmlp_probe.py "$(rdir mupfix_pixB)"/ckpt_{25020,43785,62550,81315}.pt "$(rdir mupfix_pixB_t1000)"/ckpt_{25020,43785}.pt 2>&1 \
+    | tee -a "$STUDY/decisions/mupfix_pixB_t1000.txt"
 python weight_norms.py "$(rdir b_pixel)/ckpt_81315.pt" "$(rdir mupfix_pixB)/ckpt_81315.pt" "$(rdir tune_pix_wd4)/ckpt_81315.pt" 2>&1 | tee -a "$STUDY/decisions/mupfix_pixB.txt"
 
 # latent S-width on DiTo-S (m_S_w384_frac1's settings)

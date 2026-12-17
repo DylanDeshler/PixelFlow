@@ -192,6 +192,7 @@ kv_prefix_len = 0 # > 0: this many conditioning tokens as extra keys / values on
                   # (class embedding + learned per-token embedding), read by each block from kv_prefix_start through its own
                   # norm / adaLN / key-value projections; never updated (no queries, MLP or residual): the in-context ablation
 kv_prefix_depth = False # kv_prefix: each reading block adds its own learned offset to the prefix tokens (zero at init: starts as the shared prefix)
+t_scale = 1.0 # t is multiplied by this before the timestep embedder's sinusoids (1000: DiT's convention; 1: JiT's, t in [0, 1])
 kv_prefix_class_tokens = False # the prefix tokens are a learned table of kv_prefix_len tokens per class (+ the null label for CFG)
                                # instead of class embedding + shared vector; adaLN keeps its own class embedding
 kv_prefix_exemplar_n = 0 # > 0: exemplar memory, the prefix built from N exemplar images per class (prepare_exemplars.py
@@ -519,7 +520,7 @@ model_name, arch = resolve_arch(model, **{k: (None if v < 0 else v) for k, v in 
             tail_heads=tail_heads or None, tail_head_dim=tail_head_dim or None, tail_mlp_ratio=tail_mlp_ratio if tail_mlp_ratio != 4.0 else None,
             tail_keys=tail_keys if tail_keys != 'shared' else None,
             tail_query_pos=tail_query_pos if tail_query_pos != 'sincos' else None) if tail_blocks > 0 else {}),
-    attn_gate=None if attn_gate == 'none' else attn_gate, kv_prefix_len=kv_prefix_len or None,
+    attn_gate=None if attn_gate == 'none' else attn_gate, kv_prefix_len=kv_prefix_len or None, t_scale=t_scale if t_scale != 1.0 else None,
     in_context_cond=False if not in_context_cond else None,
     in_context_class_tokens=True if in_context_class_tokens else None,
     kv_prefix_start=kv_prefix_start if kv_prefix_len and kv_prefix_start >= 0 else None,

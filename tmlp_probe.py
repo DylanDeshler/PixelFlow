@@ -48,7 +48,8 @@ for path in args[1:] if adam else args:
     sd, p = weights(c)
     W0, b0, W2, b2 = (sd[p + f't_embedder.mlp.{n}'].double() for n in ('0.weight', '0.bias', '2.weight', '2.bias'))
     t = torch.linspace(0, 1, 201, dtype=torch.float64)
-    h = emb(t) @ W0.T + b0
+    ts = ((c.get('denoiser_args') or {}).get('arch') or {}).get('t_scale', 1.0) # train_jit.py --t_scale
+    h = emb(t * ts) @ W0.T + b0
     te = torch.nn.functional.silu(h) @ W2.T + b2
     sat5 = (h < -5).double().mean().item(); dead = (h.max(0).values < -4).double().mean().item()
     s = torch.linalg.svdvals(te - te.mean(0)); pr = (s.pow(2).sum() ** 2 / s.pow(4).sum()).item()

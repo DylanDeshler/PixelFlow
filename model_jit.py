@@ -294,8 +294,9 @@ class TimestepEmbedder(nn.Module):
     """
     Embeds scalar timesteps into vector representations.
     """
-    def __init__(self, hidden_size, frequency_embedding_size=256):
+    def __init__(self, hidden_size, frequency_embedding_size=256, t_scale=1.0):
         super().__init__()
+        self.t_scale = t_scale # t is multiplied by this before the sinusoids (DiT feeds integer steps 0..999; JiT / SiT feed t in [0, 1])
         self.mlp = nn.Sequential(
             nn.Linear(frequency_embedding_size, hidden_size, bias=True),
             nn.SiLU(),
@@ -325,7 +326,7 @@ class TimestepEmbedder(nn.Module):
         return embedding
 
     def forward(self, t):
-        t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
+        t_freq = self.timestep_embedding(t * self.t_scale if self.t_scale != 1.0 else t, self.frequency_embedding_size)
         t_emb = self.mlp(t_freq)
         return t_emb
 
@@ -1221,6 +1222,7 @@ class JiT(nn.Module):
         kv_prefix_exemplars='',
         kv_prefix_exemplar_k=4,
         kv_prefix_exemplar_use=0,
+        t_scale=1.0,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -1302,7 +1304,7 @@ class JiT(nn.Module):
         assert skip_inject_block == 0 or skip_pathway, 'skip_inject_block needs skip_pathway'
 
         # time and class embed
-        self.t_embedder = TimestepEmbedder(hidden_size)
+        self.t_embedder = TimestepEmbedder(hidden_size, t_scale=t_scale)
         self.y_embedder = LabelEmbedder(num_classes, hidden_size)
         if adaln_single:
             # one modulation projection shared by every block (PixArt-alpha's t_block), instead of one per block

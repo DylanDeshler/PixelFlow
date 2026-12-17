@@ -17,7 +17,7 @@ for path in sys.argv[1:]:
     sd = next(c[k] for k in ('model_ema1', 'ema1', 'model') if k in c)
     p = next(k for k in sd if k.endswith('t_embedder.mlp.0.weight'))[: -len('t_embedder.mlp.0.weight')]
     t = torch.linspace(0, 1, 101)
-    te, h = temb(sd, p, t)
+    te, h = temb(sd, p, t * ((c.get('denoiser_args') or {}).get('arch') or {}).get('t_scale', 1.0)) # train_jit.py --t_scale
     Y = sd[p + 'y_embedder.embedding_table.weight'].float()[:1000]
     out = {'|t|': te.norm(dim=1).mean().item(), '|y|': Y.norm(dim=1).mean().item(),
            't_spread': te.std(0).norm().item(), 'y_spread': Y.std(0).norm().item(), 'sat': (h < -4).float().mean().item()}
