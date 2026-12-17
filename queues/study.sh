@@ -812,6 +812,19 @@ topup topup_latW192_e60_const latent tune_lat_lr0.00113 75060 0.05 6.0,9.0,13.5 
 [ -e "$STUDY/args/br_tune_lat_lr0.00113_e50.txt" ] || cp "$STUDY/args/tune_lat_lr0.00113.txt" "$STUDY/args/br_tune_lat_lr0.00113_e50.txt"
 topup topup_latW192_e60_dec latent br_tune_lat_lr0.00113_e50 75060 0.05 6.0,9.0,13.5 "$(rdir br_tune_lat_lr0.00113_e50)/eval_dec10k_s0.05" || true
 
+# pixel B guidance diagnostic (2026-12-17): the decayed model at epoch 110 equals the decayed one at 65 in guided FID-10K (10.20 vs
+# 10.11) although its unguided FID (36 vs 40), IS and precision at matched CFG all improved; recall at the best FID sits at ~0.55 in
+# both. Does guidance in the high-noise part of the trajectory cap diversity (Kynkaanniemi et al. 2024)? Both decayed models, FID-10K
+# (EMA 0.02, fresh samples, seed 1) with guidance off for t < 0.1 (the study's), 0.25 and 0.4, and lower scales for 0.1
+for m_ in br_b_pixel_e55:81315 br_b_pixel_e100:137610; do
+    r_=${m_%%:*}; i_=${m_##*:}
+    for v_ in 0.1:2.0,2.5 0.25:3.0,4.0,5.5 0.4:4.0,6.0,8.0; do
+        lo_=${v_%%:*}; cf_=${v_##*:}
+        step "gdiag_${r_}_lo$lo_" python eval_jit.py --ckpt="$(rdir $r_)/ckpt_$i_.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
+            --final_num_images=10000 --out_dir="$(rdir $r_)/eval_gdiag_lo$lo_" --interval_min=$lo_ --interval_max=1.0 --cfgs=$cf_ --seed=1 --plot=False || true
+    done
+done
+
 # latent B on a tokenizer larger than DiTo-$TOK_TUNE_SIZE only if that tokenizer pays off at the largest grid width (S): its S-width latent
 # cell's predicted converged guided FID beats DiTo-$TOK_TUNE_SIZE's by more than B_TOK_GAIN (3%; matched cells differed by ~1% at W192 and
 # W256). Otherwise latent B on it would cost ~a day (its 50-step DiTo decoder makes every eval slow) to re-measure a null effect.
