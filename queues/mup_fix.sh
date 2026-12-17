@@ -40,6 +40,17 @@ PY
 }
 last_kept() { ls "$1"/ckpt_*.pt | sed 's/.*ckpt_\([0-9]*\)\.pt/\1/' | sort -n | tail -1; }
 
+# first: the rest of study.sh's pixel B guidance diagnostic (same step names; finished ones skip), widened to CFG 8 at t >= 0.25 and 11 at
+# t >= 0.4 (the 0.25 optimum sat at its top scale): decayed epoch-65 vs epoch-110 model, FID-10K, EMA 0.02
+for m_ in br_b_pixel_e55:81315 br_b_pixel_e100:137610; do
+    r_=${m_%%:*}; i_=${m_##*:}
+    for v_ in 0.1:2.0,2.5 0.25:3.0,4.0,5.5 0.4:4.0,6.0,8.0 0.25:8.0:w 0.4:11.0:w; do
+        lo_=$(echo $v_ | cut -d: -f1); cf_=$(echo $v_ | cut -d: -f2); w_=$(echo $v_ | cut -d: -f3)
+        step "gdiag_${r_}_lo$lo_${w_:+_w}" python eval_jit.py --ckpt="$(rdir $r_)/ckpt_$i_.pt" --data_dir=$DATA --phema_std=0.02 --sweep_num_images=10000 \
+            --final_num_images=10000 --out_dir="$(rdir $r_)/eval_gdiag_lo$lo_${w_:+_w}" --interval_min=$lo_ --interval_max=1.0 --cfgs=$cf_ --seed=1 --plot=False || true
+    done
+done
+
 # pixel S (tune_pixS_bn128's settings)
 step mupfix_pixS python train_jit.py $PIX_BASE $(cat "$STUDY/args/tune_pixS_bn128.txt") --mup_muon=spectral --epochs=100 --eval_every_epochs=5 $SETTLE \
     --out_dir="$(rdir mupfix_pixS)" || exit 1
