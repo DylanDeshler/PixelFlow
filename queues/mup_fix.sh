@@ -107,10 +107,17 @@ pixB_test mupfix_pixB "$KV" 35 25 || exit 1
 pixB_report mupfix_pixB_t1000 mupfix_pixB
 python tmlp_probe.py "$(rdir mupfix_pixB_t1000)"/ckpt_{25020,43785}.pt "$(rdir mupfix_pixB)"/ckpt_{25020,43785}.pt "$(rdir b_pixel)"/ckpt_{25020,43785}.pt 2>&1 \
     | tee "$STUDY/decisions/mupfix_pixB_t1000.txt"
-if [ "${RUN_IC:-0}" = 1 ]; then
-    pixB_test mupfix_pixB_ic "--in_context_len=32 --batch_size=512 --gradient_accumulation_steps=2" || exit 1 # (32 extra tokens from block 4: 2 x 512 for memory)
-    pixB_report mupfix_pixB_ic mupfix_pixB
-fi
+# then single-change ablations of the control (each to epoch 35 with the epoch-25 decay branch), after the label probe (decisions/
+# cfg_label_probe.csv: class contrasts keep growing at B, guidance efficiency falls at high noise) and the second review (2026-12-18):
+# 1. in-context class tokens instead of the static KV-prefix table (they attend both ways and evolve through the blocks; JiT's default)
+# 2. no weight decay (decay timescale 1 / (lr wd) = 25 epochs at every width, overlapping the plateau; official JiT and our latents use 0)
+# 3. adaLN modulation projections on AdamW instead of Muon (official JiT: AdamW throughout)
+pixB_test mupfix_pixB_ic "--in_context_len=32 --batch_size=512 --gradient_accumulation_steps=2" 35 25 || exit 1 # (32 extra tokens from block 4: 2 x 512 for memory)
+pixB_test mupfix_pixB_wd0 "$KV --weight_decay=0" 35 25 || exit 1
+pixB_test mupfix_pixB_adaln_adamw "$KV --muon_adaln=False" 35 25 || exit 1
+pixB_report mupfix_pixB mupfix_pixB_t1000 mupfix_pixB_ic mupfix_pixB_wd0 mupfix_pixB_adaln_adamw
+python tmlp_probe.py "$(rdir mupfix_pixB_ic)"/ckpt_43785.pt "$(rdir mupfix_pixB_wd0)"/ckpt_43785.pt "$(rdir mupfix_pixB_adaln_adamw)"/ckpt_43785.pt 2>&1 \
+    | tee -a "$STUDY/decisions/mupfix_pixB_t1000.txt"
 
 # latent S-width on DiTo-S (m_S_w384_frac1's settings)
 step mupfix_latS python train_latent.py $LAT_BASE $(cat "$STUDY/args/m_S_w384_frac1.txt") --mup_muon=spectral --epochs=100 --eval_every_epochs=5 $SETTLE \
