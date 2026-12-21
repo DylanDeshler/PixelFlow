@@ -115,7 +115,14 @@ python tmlp_probe.py "$(rdir mupfix_pixB_t1000)"/ckpt_{25020,43785}.pt "$(rdir m
 pixB_test mupfix_pixB_ic "--in_context_len=32 --batch_size=512 --gradient_accumulation_steps=2" 35 25 || exit 1 # (32 extra tokens from block 4: 2 x 512 for memory)
 pixB_test mupfix_pixB_wd0 "$KV --weight_decay=0" 35 25 || exit 1
 pixB_test mupfix_pixB_adaln_adamw "$KV --muon_adaln=False" 35 25 || exit 1
-pixB_report mupfix_pixB mupfix_pixB_t1000 mupfix_pixB_ic mupfix_pixB_wd0 mupfix_pixB_adaln_adamw
+# 4. bottleneck 256 instead of 128 (second review, 2026-12-21): each 768-value patch enters through a rank-128 linear map at every
+#    width, so a wider trunk can't recover what the input layer discards; 128 was chosen at S by a 0.3% projected margin.
+#    The bottleneck -> width projection keeps the muP bottleneck rule (base 128: lr x 0.5 at 256)
+pixB_test mupfix_pixB_bn256 "$KV --bottleneck_dim=256" 35 25 || exit 1
+# 5. the second review's guidance-interval audit on existing checkpoints (queues/pixel_plateau_audit.sh): decayed epoch-65 vs
+#    epoch-110 B, lower cutoff 0.1 / 0.25 x upper cutoff 1.0 / 0.85, CFG grids, FID-10K, EMA 0.02, seed 3 (46 evals, ~4 h)
+step pixel_plateau_audit bash queues/pixel_plateau_audit.sh || true
+pixB_report mupfix_pixB mupfix_pixB_t1000 mupfix_pixB_ic mupfix_pixB_wd0 mupfix_pixB_adaln_adamw mupfix_pixB_bn256
 python tmlp_probe.py "$(rdir mupfix_pixB_ic)"/ckpt_43785.pt "$(rdir mupfix_pixB_wd0)"/ckpt_43785.pt "$(rdir mupfix_pixB_adaln_adamw)"/ckpt_43785.pt 2>&1 \
     | tee -a "$STUDY/decisions/mupfix_pixB_t1000.txt"
 

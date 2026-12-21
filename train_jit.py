@@ -614,6 +614,12 @@ effective_batch_size = batch_size * gradient_accumulation_steps
 iters_per_epoch = sampler.n // effective_batch_size
 assert iters_per_epoch > 0, f'effective batch {effective_batch_size} is larger than the dataset ({len(data):,} images); lower batch_size / gradient_accumulation_steps'
 max_iters = epochs * iters_per_epoch
+def resume_streams(it):
+    # a resumed / branched run continues with data order and noise draws it hasn't used: the sampler seeks to this step's
+    # epoch and position (a per-epoch permutation stream) and torch's RNG (noise, t, label drop, flips) is reseeded from the
+    # step. Before 2026-12-21 both restarted from the run's beginning, replaying its first epochs' exact (image, noise, t) draws
+    sampler.seek(it // iters_per_epoch, (it % iters_per_epoch) * effective_batch_size)
+    torch.manual_seed(1337 + seed + 7919 * it)
 lr = blr * effective_batch_size / 1024
 print(f"{data_dir}: {len(data):,} images, {num_classes} classes, {img_size}px | effective batch {effective_batch_size}, "
       f"{iters_per_epoch:,} iters/epoch, {max_iters:,} total iters, lr {lr:.2e}, noise scale {noise_scale}")
@@ -911,7 +917,7 @@ if init_from == 'resume':
     best_fid = checkpoint['best_fid']
     wandb_run_id = checkpoint.get('wandb_run_id')
     train_seconds = checkpoint.get('train_seconds', 0.0)
-    sampler.epoch = iter_num // iters_per_epoch
+    resume_streams(iter_num)
     checkpoint = None # free up memory
 elif branch_src:
     from phema import reconstruct
@@ -929,7 +935,7 @@ elif branch_src:
     stds_ = [float(v) for v in phema_stds.split(',') if v]
     phema_state = {'stds': stds_, 'emas': [[reconstruct(snap, branch_step, sd)[n] for n in names_] for sd in stds_]} if stds_ else None
     iter_num = branch_step
-    sampler.epoch = iter_num // iters_per_epoch
+    resume_streams(iter_num)
     ck_ = w_ = None
     print(f"branch: {branch_src} at update {branch_step} (epoch {branch_step / iters_per_epoch:.1f}): weights = its post-hoc EMA {branch_std}, "
           f"power EMAs {stds_} rebuilt there, fresh optimizer")

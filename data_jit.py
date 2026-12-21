@@ -78,10 +78,19 @@ class EpochSampler:
         self.rows = np.arange(n) if indices is None else np.asarray(indices)
         self.n = len(self.rows)
         self.batch_size = batch_size
+        self.seed = seed
         self.rng = np.random.default_rng(seed)
         self.epoch = 0
         self.perm = self.rows[self.rng.permutation(self.n)]
         self.pos = 0
+
+    def seek(self, epoch, pos):
+        # resume mid-run without replaying the run's first permutations: this epoch's order (and every later one) from a stream
+        # seeded by (seed, epoch), starting `pos` rows in. (Before 2026-12-21 a resume restarted the stream from epoch 0's order.)
+        self.epoch = epoch
+        self.rng = np.random.default_rng([self.seed, epoch])
+        self.perm = self.rows[self.rng.permutation(self.n)]
+        self.pos = min(pos, self.n)
 
     def next(self):
         if self.pos + self.batch_size > self.n:

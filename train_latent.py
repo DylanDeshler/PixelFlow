@@ -760,6 +760,9 @@ if eval_cfgs or cfg_search: # evaluation only: a guided sweep / search of the re
 # training
 sampler = EpochSampler(len(train_data), batch_size, seed=seed, indices=train_rows)
 sampler.epoch = iter_num // iters_per_epoch
+if iter_num > 0: # resumed / branched: fresh data order and noise, not a replay of the run's first epochs (before 2026-12-21)
+    sampler.seek(iter_num // iters_per_epoch, (iter_num % iters_per_epoch) * batch_size)
+    torch.manual_seed(seed + 7919 * iter_num)
 rng = np.random.default_rng(seed + iter_num)
 pool = ThreadPoolExecutor(1) # reads the next batch while the GPU trains on this one
 fetch = lambda: train_data.get(sampler.next(), flip=True, rng=rng)
