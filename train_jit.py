@@ -41,6 +41,7 @@ from balancer import GradientBalancer
 from masking import TokenMasker, flow_loss
 from loss_weighting import LossWeighting, image_power_spectrum
 from muon import Muon, CombinedOptimizer
+from jit_optim import make_adamw, scheduled_lr
 import diagnostics as diag_lib
 import alloc_eval as alloc_lib
 from util.progress import bar
@@ -303,6 +304,7 @@ muon_adaln = True # adaLN modulation projections on Muon (2D hidden weights) or,
 grad_clip = 1.0
 ema_decay1 = 0.9999
 ema_decay2 = 0.9996
+fixed_eval_epochs = '' # comma-separated epochs to export EMA2 and an additional 0.9998 EMA for fixed-window comparisons
 phema_stds = '' # post-hoc EMA (EDM2, phema.py): power-function EMAs to track, e.g. '0.05,0.10' (sigma_rel: window as a fraction of
                 # training so far); '' = off. Alongside JiT's EMA1 / EMA2, which stay as they are. posthoc_ema.py then builds
                 # any sigma_rel from the snapshots and scores it
@@ -866,12 +868,8 @@ def _mup_mult(p):
 decay_groups = {}
 for p in decay:
     decay_groups.setdefault(_mup_mult(p), []).append(p)
-adamw = torch.optim.AdamW(
-    [{'params': no_decay, 'weight_decay': 0.0, 'peak_lr': aux_lr, 'lr': aux_lr}]
-    + [{'params': ps, 'weight_decay': weight_decay / m, 'peak_lr': aux_lr * m, 'lr': aux_lr * m} for m, ps in sorted(decay_groups.items())]
-    + ([{'params': weighter_params, 'weight_decay': 0.0, 'peak_lr': lr * loss_weight_lr_mult, 'lr': lr * loss_weight_lr_mult}] if weighter_params else []),
-    lr=lr, betas=(beta1, beta2), fused=device_type == 'cuda',
-)
+adamw = make_adamw(no_decay, decay_groups, weighter_params, loss_weight_lr_mult,
+                   lr, aux_lr, weight_decay, beta1, beta2, device_type)
 if optimizer_type == 'muon':
     assert muon_adjust_lr in ('match_rms_adamw', 'original'), f"muon_adjust_lr must be 'match_rms_adamw' or 'original', got {muon_adjust_lr}"
     # Moonshot's scaling reuses the AdamW lr and weight decay; the original recipe has its own
@@ -894,6 +892,10 @@ else:
 # init these up here, can override if init_from='resume'
 iter_num = 0
 best_fid = float('inf')
+fixed_exports = {int(e) * iters_per_epoch for e in fixed_eval_epochs.split(',') if e}
+if fixed_exports and (branch_src or ema_warmup or ema_decay1 != .9999 or ema_decay2 != .9996):
+    raise ValueError('fixed_eval_epochs requires .9999/.9996, no EMA warmup and a fresh or resumed run')
+extra_ema = [p.detach().clone() for p in denoiser.parameters()] if fixed_exports else None
 wandb_run_id = None
 train_seconds = 0.0
 
@@ -904,6 +906,10 @@ if init_from == 'resume':
     denoiser.ema_params1 = [checkpoint['model_ema1'][name].to(device) for name, _ in denoiser.named_parameters()]
     denoiser.ema_params2 = [checkpoint['model_ema2'][name].to(device) for name, _ in denoiser.named_parameters()]
     phema_state = checkpoint.get('phema')
+    if fixed_exports:
+        extra_ema = checkpoint['fixed_ema_9998']
+        if len(extra_ema) != len(list(denoiser.parameters())):
+            raise ValueError('incomplete fixed EMA in checkpoint')
     if projector is not None:
         projector.load_state_dict(checkpoint['projector'])
     if masker is not None:
@@ -1071,17 +1077,8 @@ if diag:
     print(f"diagnostics on ({time.time() - _t_diag:.0f}s to set up): {len(val_data):,} held-out images, probes on blocks {probe_blocks} at t={probe_ts}, attention tiles {window_tiles}")
 
 def get_lr(it):
-    # per-iteration version of JiT's schedule: linear warmup, then constant or half-cycle cosine
-    if warmup_updates >= 0 and it < warmup_updates:
-        return lr * it / warmup_updates
-    epoch = it / iters_per_epoch
-    if warmup_updates < 0 and epoch < warmup_epochs:
-        return lr * epoch / warmup_epochs
-    if cooldown_from >= 0 and it >= cooldown_from:
-        return lr * max(0.0, 1.0 - (it - cooldown_from) / max(1, cooldown_updates))
-    if lr_schedule == 'constant':
-        return lr
-    return min_lr + (lr - min_lr) * 0.5 * (1. + math.cos(math.pi * (epoch - warmup_epochs) / (epochs - warmup_epochs)))
+    return scheduled_lr(it, lr, iters_per_epoch, warmup_updates, warmup_epochs,
+                        cooldown_from, cooldown_updates, lr_schedule, min_lr, epochs)
 
 class SpectrumAccumulator:
     # radially binned power of the first n generated samples
@@ -1592,15 +1589,28 @@ def save_checkpoint():
         'train_seconds': train_seconds,
         'phema': phema.state() if phema is not None else None,
     }
-    # write then rename, so a preemption mid-save can't corrupt the only checkpoint
+    if extra_ema is not None:
+        checkpoint['fixed_ema_9998'] = extra_ema
+        if iter_num in fixed_exports:
+            # Export independent EMA1-format files so eval_jit doesn't load all copies.
+            for tag, weights in [('9996', ema2), ('9998', dict(denoiser.state_dict()))]:
+                if tag == '9998':
+                    weights.update(zip(dict(denoiser.named_parameters()), extra_ema))
+                target = os.path.join(out_dir, f'fixed_{tag}_{iter_num}.pt')
+                torch.save(dict(model_ema1=weights, denoiser_args=denoiser_args, iter_num=iter_num,
+                                epoch=iter_num / iters_per_epoch, config=config), target + '.tmp')
+                os.replace(target + '.tmp', target)
+    if (keep_iters and iter_num % keep_iters == 0) or iter_num in keep_at or (keep_ckpt_at_eval and (iter_num % eval_iters == 0 or iter_num == max_iters)):
+        # milestone for eval_jit.py / eval_linear.py: the EMA1 weights and what's needed to rebuild the model
+        milestone = os.path.join(out_dir, f'ckpt_{iter_num}.pt')
+        torch.save({'model_ema1': ema1, 'denoiser_args': denoiser_args, 'iter_num': iter_num, 'epoch': iter_num / iters_per_epoch,
+                    'config': config}, milestone + '.tmp')
+        os.replace(milestone + '.tmp', milestone)
+    # Commit the resume point last, once its eval files are complete.
     t_save = time.time()
     tmp_path = os.path.join(out_dir, 'ckpt.pt.tmp')
     torch.save(checkpoint, tmp_path)
     os.replace(tmp_path, os.path.join(out_dir, 'ckpt.pt'))
-    if (keep_iters and iter_num % keep_iters == 0) or iter_num in keep_at or (keep_ckpt_at_eval and (iter_num % eval_iters == 0 or iter_num == max_iters)):
-        # milestone for eval_jit.py / eval_linear.py: the EMA1 weights and what's needed to rebuild the model
-        torch.save({'model_ema1': ema1, 'denoiser_args': denoiser_args, 'iter_num': iter_num, 'epoch': iter_num / iters_per_epoch,
-                    'config': config}, os.path.join(out_dir, f'ckpt_{iter_num}.pt'))
     print(f"saved checkpoint to {out_dir} at iter {iter_num} (epoch {iter_num / iters_per_epoch:.2f}) in {time.time() - t_save:.1f}s")
 
 # logging
@@ -1816,6 +1826,9 @@ while True:
     # flush the gradients as soon as we can, no need for this memory anymore
     optimizer.zero_grad(set_to_none=True)
     denoiser.update_ema(iter_num)
+    if extra_ema is not None:
+        with torch.no_grad():
+            torch._foreach_lerp_(extra_ema, list(denoiser.parameters()), 0.0002)
     if phema is not None:
         phema.update(denoiser.parameters(), iter_num + 1) # t = optimizer steps taken, counting this one
     tick('ema')
