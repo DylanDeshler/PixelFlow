@@ -18,7 +18,7 @@ DATA = Path(os.environ.get('JIT_DATA_ROOT', '/data')).resolve()/'in1k_128'
 PER = 1251
 EPOCH = 80
 # power02 first (the number compared so far), then the longer EMAs.
-EMAS = ('power02', 'power05', 'power10', 'fixed9998', 'fixed9999', 'fixed9996')
+EMAS = ('power02', 'power05')  # rest dropped 2026-12-22: power05 was already worse than power02 at e80
 
 
 def main():
