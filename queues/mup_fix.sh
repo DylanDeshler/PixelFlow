@@ -126,6 +126,7 @@ pixB_report mupfix_pixB mupfix_pixB_t1000 mupfix_pixB_ic mupfix_pixB_wd0 mupfix_
 python tmlp_probe.py "$(rdir mupfix_pixB_ic)"/ckpt_43785.pt "$(rdir mupfix_pixB_wd0)"/ckpt_43785.pt "$(rdir mupfix_pixB_adaln_adamw)"/ckpt_43785.pt 2>&1 \
     | tee -a "$STUDY/decisions/mupfix_pixB_t1000.txt"
 
+if [ "${RUN_LATS:-1}" = 1 ]; then # (2026-12-22: deferred until after the JiT regression pair, queues/chain_jit_regression.sh)
 # latent S-width on DiTo-S (m_S_w384_frac1's settings)
 step mupfix_latS python train_latent.py $LAT_BASE $(cat "$STUDY/args/m_S_w384_frac1.txt") --mup_muon=spectral --epochs=100 --eval_every_epochs=5 $SETTLE \
     --out_dir="$(rdir mupfix_latS)" || exit 1
@@ -134,3 +135,4 @@ it=$(last_kept "$(rdir mupfix_latS)")
 python weight_norms.py "$(rdir tune_lat_lr0.00113)/ckpt_$it.pt" "$(rdir m_S_w384_frac1)/ckpt_$it.pt" "$(rdir mupfix_latS)/ckpt_$it.pt" 2>&1 \
     | tee -a "$STUDY/decisions/mupfix_latS.txt"
 echo "validation done: see $STUDY/decisions/mupfix_*.txt" > "$Q/muon_val.finished"
+fi
