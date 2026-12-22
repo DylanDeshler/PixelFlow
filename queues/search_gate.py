@@ -21,11 +21,12 @@ def scores(folder, epoch):
 
 e65, e80 = scores(OLD, 65), scores(NEW, 80)
 bench = json.loads((ROOT/'runs/muon_bench/result.json').read_text())
-same = 'power02' in e65 and 'power02' in e80 and e80['power02'] < e65['power02']
-best = bool(e65) and bool(e80) and min(e80.values()) < min(e65.values())
+# Only EMAs scored at both epochs (e65 has power02 and fixed9996), so a longer EMA at 80 can't pass for progress.
+common = sorted(set(e65) & set(e80))
+improved = {k: e80[k] < e65[k] for k in common}
 workers = 2 if bench['speedup'] >= 1.15 and bench['pair']['peak_mem_mib'] < 44000 else 1
-verdict = dict(e65=e65, e80=e80, improved_same_ema=same, improved_best_ema=best,
-               speedup=bench['speedup'], workers=workers, start=same or best)
+verdict = dict(e65=e65, e80=e80, improved=improved, speedup=bench['speedup'], workers=workers,
+               start=any(improved.values()))
 (ROOT/'runs/queue_logs/search_gate.json').write_text(json.dumps(verdict, indent=2))
 print(json.dumps(verdict), file=sys.stderr)
 if not verdict['start']:
