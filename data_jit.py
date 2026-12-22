@@ -13,6 +13,7 @@ Layout of a prepared dataset dir:
 """
 
 import os
+import hashlib
 import json
 import queue
 import threading
@@ -69,16 +70,42 @@ class MemmapImages:
         idx = np.sort(idx) # sorted reads are much friendlier to the page cache / disk
         return self.images[idx], self.labels[idx]
 
+class TrainingStreams:
+    """Independent per-microbatch draws, indexed by consumption, never by prefetch."""
+    def __init__(self, seed, device):
+        self.seed = seed
+        self.generators = {k: torch.Generator(device=device) for k in ('flip', 'label', 'time', 'noise')}
+
+    def at(self, key, microstep):
+        # Mix the entire key, including low bits (CPU seeds can alias on high bits).
+        key_bytes = f'jit-v1/{self.seed}/{microstep}/{key}'.encode('ascii')
+        value = int.from_bytes(hashlib.blake2b(key_bytes, digest_size=8).digest(), 'little')
+        return self.generators[key].manual_seed(value)
+
+    def diffusion(self, microstep):
+        return tuple(self.at(k, microstep) for k in ('label', 'time', 'noise'))
+
+
 class EpochSampler:
     """
     Shuffled without-replacement batches, reshuffling every epoch (drop_last semantics).
     """
-    def __init__(self, n, batch_size, seed=0, indices=None):
+    def __init__(self, n, batch_size, seed=0, indices=None, replay_accumulation=None):
         # indices: draw only these dataset rows (e.g. with held-out rows removed); default all n
         self.rows = np.arange(n) if indices is None else np.asarray(indices)
         self.n = len(self.rows)
         self.batch_size = batch_size
         self.seed = seed
+        self.replay = replay_accumulation is not None
+        self.limit = self.n
+        if self.replay:
+            # Drop any partial optimizer batch, even when a full microbatch fits.
+            effective = batch_size * replay_accumulation
+            self.limit = (self.n // effective) * effective
+            if not self.limit:
+                raise ValueError('Dataset smaller than one optimizer batch')
+            self.seek(0, 0)
+            return
         self.rng = np.random.default_rng(seed)
         self.epoch = 0
         self.perm = self.rows[self.rng.permutation(self.n)]
@@ -93,10 +120,13 @@ class EpochSampler:
         self.pos = min(pos, self.n)
 
     def next(self):
-        if self.pos + self.batch_size > self.n:
-            self.epoch += 1
-            self.perm = self.rows[self.rng.permutation(self.n)]
-            self.pos = 0
+        if self.pos + self.batch_size > self.limit:
+            if self.replay:
+                self.seek(self.epoch + 1, 0)
+            else:
+                self.epoch += 1
+                self.perm = self.rows[self.rng.permutation(self.n)]
+                self.pos = 0
         idx = self.perm[self.pos:self.pos + self.batch_size]
         self.pos += self.batch_size
         return idx
@@ -168,7 +198,7 @@ class Prefetcher:
         except BaseException as e: # surfaced by next()
             self.ready.put((None, e))
 
-    def next(self):
+    def next(self, flip_generator=None):
         k, err = self.ready.get()
         if k is None:
             raise RuntimeError('background data loading failed') from err
@@ -186,7 +216,7 @@ class Prefetcher:
         self.free.put(k)
         x = x.permute(0, 3, 1, 2)
         if self.flip:
-            mask = torch.rand(x.shape[0], device=self.device) < 0.5
+            mask = torch.rand(x.shape[0], device=self.device, generator=flip_generator) < 0.5
             x = torch.where(mask.view(-1, 1, 1, 1), x.flip(-1), x)
         return normalize(x.float().div_(255).mul_(2).sub_(1)), y
 
@@ -251,7 +281,7 @@ def residual_to_pm1(r):
     # a model-space difference (e.g. x - x_pred) in [-1, 1] units (linear: the bias cancels)
     return r if _DATA_NORM == 'pm1' else _apply(_A_INV, r)
 
-def to_model_input(x_uint8, flip, device):
+def to_model_input(x_uint8, flip, device, flip_generator=None):
     """
     uint8 [B, R, R, 3] numpy -> float [B, 3, R, R] in the model's data space (normalize(): [-1, 1] by default) on device,
     with optional random horizontal flips.
@@ -259,6 +289,6 @@ def to_model_input(x_uint8, flip, device):
     x = torch.from_numpy(x_uint8).pin_memory() if 'cuda' in str(device) else torch.from_numpy(x_uint8)
     x = x.to(device, non_blocking=True).permute(0, 3, 1, 2)
     if flip:
-        mask = torch.rand(x.shape[0], device=device) < 0.5
+        mask = torch.rand(x.shape[0], device=device, generator=flip_generator) < 0.5
         x = torch.where(mask.view(-1, 1, 1, 1), x.flip(-1), x)
     return normalize(x.float().div_(255).mul_(2).sub_(1))

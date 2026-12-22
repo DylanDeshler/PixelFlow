@@ -1,4 +1,4 @@
-# Vendored unchanged from https://github.com/LTH14/JiT (commit cbc743a, MIT license, see LICENSE_JiT).
+# Adapted from https://github.com/LTH14/JiT (commit cbc743a, MIT license, see LICENSE_JiT).
 import torch
 import torch.nn as nn
 from model_jit import JiT_models
@@ -40,25 +40,32 @@ class Denoiser(nn.Module):
         self.cfg_scale = args.cfg
         self.cfg_interval = (args.interval_min, args.interval_max)
 
-    def drop_labels(self, labels):
-        drop = torch.rand(labels.shape[0], device=labels.device) < self.label_drop_prob
+    def drop_labels(self, labels, generator=None):
+        drop = torch.rand(labels.shape[0], device=labels.device, generator=generator) < self.label_drop_prob
         out = torch.where(drop, torch.full_like(labels, self.num_classes), labels)
         return out
 
-    def sample_t(self, n: int, device=None):
+    def sample_t(self, n: int, device=None, generator=None):
         if self.P_std_right == self.P_std:
-            z = torch.randn(n, device=device) * self.P_std + self.P_mean
+            z = torch.randn(n, device=device, generator=generator) * self.P_std + self.P_mean
         else: # two-piece normal in logit space: a half-normal on each side of the mode, sides drawn in proportion to their std
-            h = torch.randn(n, device=device).abs()
-            right = torch.rand(n, device=device) < self.P_std_right / (self.P_std + self.P_std_right)
+            h = torch.randn(n, device=device, generator=generator).abs()
+            right = torch.rand(n, device=device, generator=generator) < self.P_std_right / (self.P_std + self.P_std_right)
             z = self.P_mean + torch.where(right, h * self.P_std_right, -h * self.P_std)
         return torch.sigmoid(z)
 
-    def forward(self, x, labels):
-        labels_dropped = self.drop_labels(labels) if self.training else labels
-
-        t = self.sample_t(x.size(0), device=x.device).view(-1, *([1] * (x.ndim - 1)))
-        e = torch.randn_like(x) * self.noise_scale
+    def forward(self, x, labels, *, streams=None):
+        if streams is None:
+            labels_dropped = self.drop_labels(labels) if self.training else labels
+            t = self.sample_t(x.size(0), device=x.device)
+            e = torch.randn_like(x)
+        else:
+            label_gen, time_gen, noise_gen = streams
+            labels_dropped = self.drop_labels(labels, label_gen) if self.training else labels
+            t = self.sample_t(x.size(0), device=x.device, generator=time_gen)
+            e = torch.empty_like(x).normal_(generator=noise_gen)
+        t = t.view(-1, *([1] * (x.ndim - 1)))
+        e = e * self.noise_scale
 
         z = t * x + (1 - t) * e
         v = (x - z) / (1 - t).clamp_min(self.t_eps)

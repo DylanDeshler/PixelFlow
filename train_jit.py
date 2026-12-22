@@ -273,6 +273,7 @@ blr = 2e-4 # base lr per 1024 images
 # second time-embedding layer; the bottleneck's second projection by the bottleneck's own ratio) trains at lr x base / width,
 # its weight decay x width / base (lr x wd, the averaging timescale, unchanged); embeddings, the class / in-context tables, the
 # pixel input projection, biases and gains keep theirs. At width = base every multiplier is 1 (runs tuned there are unchanged)
+jit_width_transfer = False # B-anchored JiT/16 KV initialization and optimizer validation
 mup_base_width = 0 # 0 = off
 mup_muon = 'spectral' # the Muon matrices' width rule. 'spectral' (2026-12-17): lr x sqrt(base / width), weight decay x sqrt(width / base)
                       # (lr x wd fixed). match_rms Muon's update 0.2 sqrt(max(A, B)) O is full-rank, so its spectral norm grows as
@@ -295,8 +296,9 @@ beta2 = 0.95
 optimizer_type = 'adamw' # 'adamw' (JiT) or 'muon': Muon for the 2D weight matrices inside the transformer blocks, AdamW for everything else
 muon_adjust_lr = 'match_rms_adamw' # 'match_rms_adamw' (Moonshot: update RMS matched to AdamW, Muon uses the AdamW lr and weight_decay)
                                    # or 'original' (Keller Jordan: muon_lr / muon_weight_decay below)
-muon_lr = 0.02 # 'original' only (reference default)
-muon_weight_decay = 0.0 # 'original' only (reference default)
+muon_lr = 0.02 # used with 'original' or muon_independent
+muon_independent = False # use muon_lr and muon_weight_decay even with match_rms_adamw
+muon_weight_decay = 0.0 # used with 'original' or muon_independent
 muon_momentum = 0.95 # reference default, Nesterov
 muon_ns_steps = 5 # Newton-Schulz iterations, reference default
 muon_split_fused = True # orthogonalize fused weights per component: qkv -> q, k, v; SwiGLU w12 -> w1, w2; adaLN -> its 6 projections
@@ -371,6 +373,7 @@ diag_memorization = False # 7: nearest training image of each sample (Inception 
 diag_opt_stats = True # 4: grad norms and update/weight ratios per block, every log_interval
 # system
 seed = 0
+replay_inputs = False # deterministic epoch permutations and microstep-keyed JiT training draws
 device = 'cuda'
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float32'
 compile = True # torch.compile the whole network; False disables dynamo entirely
@@ -611,7 +614,10 @@ if train_frac < 1:
     _sub = subset_rows(data_dir, data.labels, train_frac)
     train_rows = _sub if train_rows is None else np.intersect1d(train_rows, _sub)
     print(f"training subset: {train_frac:g} of the data, {len(train_rows):,} images (nested, class-stratified: {data_dir}/subsets/)")
-sampler = EpochSampler(len(data), batch_size, seed=seed, indices=train_rows)
+from data_jit import TrainingStreams
+input_streams = TrainingStreams(seed, device) if replay_inputs else None
+sampler = EpochSampler(len(data), batch_size, seed=seed, indices=train_rows,
+                       replay_accumulation=gradient_accumulation_steps if replay_inputs else None)
 effective_batch_size = batch_size * gradient_accumulation_steps
 iters_per_epoch = sampler.n // effective_batch_size
 assert iters_per_epoch > 0, f'effective batch {effective_batch_size} is larger than the dataset ({len(data):,} images); lower batch_size / gradient_accumulation_steps'
@@ -627,10 +633,11 @@ print(f"{data_dir}: {len(data):,} images, {num_classes} classes, {img_size}px | 
       f"{iters_per_epoch:,} iters/epoch, {max_iters:,} total iters, lr {lr:.2e}, noise scale {noise_scale}")
 
 EX_AUX = None # the current batch's exemplar slots (kv_prefix_exemplar_policy='exclude'), set by get_batch with each batch
-def get_batch():
+def get_batch(microstep):
     global EX_AUX
+    flip_gen = input_streams.at('flip', microstep) if replay_inputs else None
     if prefetcher is not None:
-        out = prefetcher.next()
+        out = prefetcher.next(flip_generator=flip_gen)
         EX_AUX = prefetcher.last_aux
         return out
     idx = sampler.next()
@@ -638,7 +645,7 @@ def get_batch():
     if ex_slot is not None:
         EX_AUX = torch.from_numpy(ex_slot[idx]).to(device)
     y = torch.from_numpy(y)
-    return to_model_input(x, flip=True, device=device), (y.pin_memory() if 'cuda' in device else y).to(device, non_blocking=True) # pinned: no stream sync
+    return to_model_input(x, flip=True, device=device, flip_generator=flip_gen), (y.pin_memory() if 'cuda' in device else y).to(device, non_blocking=True) # pinned: no stream sync
 phase_acc, phase_clock = {}, [0.0] # (phase_timing)
 prefetcher = None # started just before training (after a resume has set the sampler's epoch)
 
@@ -655,6 +662,13 @@ denoiser_args = dict(
 )
 assert not (P_std_right > 0 and token_sizes), 'P_std_right: the two-size allocator assumes a symmetric logit-normal (alloc.t_dist)'
 denoiser = build_denoiser(**denoiser_args).to(device)
+if jit_width_transfer:
+    import jit_width
+    if (optimizer_type != 'muon' or mup_base_width != jit_width.BASE or aux_lr_mult != 1.
+            or muon_independent or not muon_adaln or not muon_split_fused
+            or effective_batch_size != 1024 or mup_base_bottleneck != 0):
+        raise ValueError('Inconsistent B-anchored optimizer settings')
+    jit_width.initialize(denoiser.net)
 denoiser.ema_warmup = ema_warmup
 assert skip_pathway_drop_prob == 0 or skip_pathway, 'skip_pathway_drop_prob needs skip_pathway'
 assert 0 <= skip_pathway_drop_prob < 1, 'skip_pathway_drop_prob must be in [0, 1)'
@@ -855,6 +869,8 @@ bn_ = arch.get('bottleneck_dim') or 0
 mup_bn = (mup_base_bottleneck / bn_) if (mup_base_width > 0 and mup_base_bottleneck and bn_) else 1.0
 _names = {id(p): n for n, p in trainable}
 def _mup_mult(p):
+    if jit_width_transfer:
+        return jit_width.rule(_names[id(p)].removeprefix('net.'), width_)[1]
     # muP's Adam rule: a matrix whose fan-in grows with width gets lr x base / width; tables, input projections and vectors keep theirs
     n = _names.get(id(p), '')
     if p.ndim < 2 or any(k in n for k in ('embedding_table', 'kv_prefix_table', 'in_context_table', 'posemb', 'x_embedder.proj1', 't_embedder.mlp.0')): # (fixed fan-in inputs)
@@ -872,8 +888,8 @@ adamw = make_adamw(no_decay, decay_groups, weighter_params, loss_weight_lr_mult,
                    lr, aux_lr, weight_decay, beta1, beta2, device_type)
 if optimizer_type == 'muon':
     assert muon_adjust_lr in ('match_rms_adamw', 'original'), f"muon_adjust_lr must be 'match_rms_adamw' or 'original', got {muon_adjust_lr}"
-    # Moonshot's scaling reuses the AdamW lr and weight decay; the original recipe has its own
-    peak_muon_lr, muon_wd = (lr, weight_decay) if muon_adjust_lr == 'match_rms_adamw' else (muon_lr, muon_weight_decay)
+    # By default match_rms_adamw shares the AdamW base LR and decay.
+    peak_muon_lr, muon_wd = (lr, weight_decay) if muon_adjust_lr == 'match_rms_adamw' and not muon_independent else (muon_lr, muon_weight_decay)
     muon = Muon([{'params': ps, 'split': k, 'peak_lr': peak_muon_lr * mup_mu, 'lr': peak_muon_lr * mup_mu, 'weight_decay': muon_wd / mup_mu}
                  for k, ps in sorted(muon_params.items())],
                 lr=peak_muon_lr, momentum=muon_momentum, weight_decay=muon_wd, ns_steps=muon_ns_steps, adjust_lr=muon_adjust_lr)
@@ -902,6 +918,10 @@ train_seconds = 0.0
 if init_from == 'resume':
     print(f"Resuming training from {out_dir}")
     checkpoint = torch.load(os.path.join(out_dir, 'ckpt.pt'), map_location=device, weights_only=False)
+    if replay_inputs:
+        for key in ('replay_inputs', 'seed', 'batch_size', 'gradient_accumulation_steps', 'grad_clip'):
+            if checkpoint['config'].get(key) != config[key]:
+                raise ValueError(f'Cannot resume with a changed {key}')
     denoiser.load_state_dict(checkpoint['model'])
     denoiser.ema_params1 = [checkpoint['model_ema1'][name].to(device) for name, _ in denoiser.named_parameters()]
     denoiser.ema_params2 = [checkpoint['model_ema2'][name].to(device) for name, _ in denoiser.named_parameters()]
@@ -949,6 +969,10 @@ else:
     denoiser.ema_params1 = [p.detach().clone() for p in denoiser.parameters()]
     denoiser.ema_params2 = [p.detach().clone() for p in denoiser.parameters()]
     phema_state = None
+if jit_width_transfer:
+    group_report = jit_width.audit(denoiser.net, muon, adamw, lr, weight_decay)
+    with open(os.path.join(out_dir, 'width_groups.json'), 'w') as report:
+        json.dump(group_report, report, indent=2)
 phema = None # post-hoc EMA: power-function EMAs of every denoiser parameter (phema.py), snapshotted for posthoc_ema.py
 if phema_stds:
     phema = PowerEMA(denoiser.parameters(), [float(v) for v in phema_stds.split(',') if v])
@@ -1639,7 +1663,7 @@ keep_iters = keep_ckpt_every_epochs * iters_per_epoch
 # training loop
 if data_workers > 0:
     prefetcher = Prefetcher(data, sampler, device, flip=True, workers=data_workers, depth=data_prefetch, aux=ex_slot)
-X, Y = get_batch() # fetch the very first batch
+X, Y = get_batch(iter_num * gradient_accumulation_steps) # first unconsumed batch
 t0 = time.time()
 data_seconds = 0.0 # per step: host time spent in get_batch (reset every iteration)
 local_iter_num = 0 # number of iterations in the lifetime of this process
@@ -1766,12 +1790,16 @@ while True:
             torch.cuda.synchronize()
         phase_clock[0] = time.perf_counter()
     for micro_step in range(gradient_accumulation_steps):
+        global_microstep = iter_num * gradient_accumulation_steps + micro_step
         with ctx:
             loss_parts = {}
             if masker is None and not (encoder is not None and repa_adapter == 'mta') and not skip_stop_grad and loss_weighter is None and not token_sizes and ex_slot is None:
-                loss_fm = denoiser(X, Y) # JiT's own loss
+                draws = input_streams.diffusion(global_microstep) if replay_inputs else None
+                loss_fm = denoiser(X, Y, streams=draws) if replay_inputs else denoiser(X, Y)
                 loss_parts['skip'] = loss_fm
             else:
+                if replay_inputs:
+                    raise ValueError('replay_inputs requires the standard JiT loss')
                 # same loss, but exposing this forward's t / dropped labels (the PixelREPA adapter is conditioned on them)
                 # and, with skip_stop_grad, adding the trunk-only prediction's loss
                 token_mask = masker.sample(len(X), mask_ratio, mask_prob, device) if masker is not None else None
@@ -1801,7 +1829,7 @@ while True:
         tick('forward')
         # immediately fetch the next batch while the GPU works on the forward pass
         t_data = time.time()
-        X, Y = get_batch()
+        X, Y = get_batch(global_microstep + 1)
         data_seconds += time.time() - t_data # host time reading the next batch (the GPU only overlaps it with the forward)
         tick('data')
         if not token_sizes: # (already backpropagated per path)
