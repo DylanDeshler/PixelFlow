@@ -17,8 +17,8 @@ def command(script, **kwargs):
 
 
 def plan(root, data, size, updates, epochs, batch):
-    arms = ('baseline','class')
-    for arm in arms:
+    # Class arm first, end to end (tokenizer, cache, DiT), so its result lands before the baseline's.
+    for arm in ('class','baseline'):
         path = root/arm/'tokenizer'
         yield arm,'tokenizer',command('train_dito.py', data_dir=data, out_dir=path,
             size=size, class_cond=arm=='class', class_drop_prob=.1, seed=0, batch_size=64,
@@ -26,9 +26,8 @@ def plan(root, data, size, updates, epochs, batch):
             max_updates=updates,eval_every=100000,eval_images=2000,decode_steps=50,
             data_workers=8, phema_stds='0.05',resume_every=1000,
             settle_tol=0.,converge_tol=0.),path/f'ckpt_{updates}.pt'
-    for arm in arms:
         run = root/arm
-        vae = 'dito:'+str(run/'tokenizer'/f'ckpt_{updates}.pt')
+        vae = 'dito:'+str(path/f'ckpt_{updates}.pt')
         yield arm,'cache',command('prepare_latents.py', data_dir=data,vae=vae,
             out_dir=run/'cache',batch_size=128),run/'cache'/'meta.json'
         yield arm,'dit',command('train_latent.py',data_dir=data,latent_dir=run/'cache',vae=vae,
