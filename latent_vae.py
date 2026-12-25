@@ -71,11 +71,18 @@ def load_vae(name, device):
     if is_dito(name): # a train_dito.py checkpoint: 'dito:runs/in1k_128/dito-B/base/ckpt_100000.pt'
         from dito_model import DiTo
         ck = torch.load(name[5:], map_location='cpu', weights_only=False)
-        vae = DiTo(ck['size'], img_size=ck['img_size'], zaug_p=ck['zaug_p'], render_n_steps=ck['decode_steps'])
+        vae = DiTo(ck['size'], img_size=ck['img_size'], zaug_p=ck['zaug_p'], render_n_steps=ck['decode_steps'],
+                   num_classes=ck.get('num_classes', 0), class_drop_prob=ck.get('class_drop_prob', .1))
         vae.load_state_dict(ck['model'])
         vae.encode_mean = lambda x: vae.encode(x) # deterministic (no KL posterior): the LayerNorm'd encoder output
-        vae.decode_img = lambda z: vae.decode(z) # the paper's Euler sampler from fresh noise
+        vae.decode_img = vae.decode
+        vae.dito_classes = ck.get('num_classes', 0)
+        vae.dito_index = ck.get('imagenet_index')
         vae.dito_record = {k: ck[k] for k in ('train_pflops', 'train_gflops_per_image', 'iter_num', 'train_images', 'train_frac', 'size')}
+        for key in ('train_seconds','overhead_seconds','encode_gflops','decode_gflops','unet_gflops',
+                    'decode_steps','encoder_params','decoder_params','ema_std','num_classes','class_drop_prob','img_size'):
+            if key in ck:
+                vae.dito_record[key] = ck[key]
         vae = vae.to(device).eval().requires_grad_(False)
         def _compile(): # in place, as train_dito.py (state-dict keys unchanged). Decoding is 50 UNet calls per image (~5 TFLOPs) and
             if 'cuda' in str(device): # dominates the latent runs' evals; uncompiled it runs at about half the speed. Called by the user

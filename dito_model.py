@@ -1,6 +1,6 @@
 """
 DiTo (Chen et al. 2025, "Diffusion Autoencoders are Scalable Image Tokenizers"), from the official code
-(https://github.com/yinboc/dito, Apache-2.0). The network modules below are copied verbatim from it (the registry decorators
+(https://github.com/yinboc/dito, Apache-2.0). The network modules below are adapted from it (the registry decorators
 removed): the LDM/VQGAN convolutional encoder (models/ldm/vqgan/model.py: Encoder and what it uses) with its f8c4 config
 (models/ldm/vqgan/utils.py), the Consistency-Decoder UNet (models/networks/consistency_decoder_unet.py), flow matching
 (models/diffusion/fm.py) and its Euler sampler (models/diffusion/samplers.py). The DiTo class at the end re-assembles the
@@ -371,7 +371,7 @@ default_configs = {
 }
 
 
-# ---- models/networks/consistency_decoder_unet.py (verbatim, registry removed; its Downsample / Upsample renamed CD* so they
+# ---- models/networks/consistency_decoder_unet.py (class conditioning added, registry removed; its Downsample / Upsample renamed CD* so they
 #      don't shadow the encoder's classes of the same names in this one module) ---------------------------------------------------
 
 class TimestepEmbedding(nn.Module):
@@ -522,7 +522,7 @@ class CDUpsample(nn.Module):
 
 
 class ConsistencyDecoderUNet(nn.Module):
-    def __init__(self, in_channels=3, z_dec_channels=None, c0=320, c1=640, c2=1024, pe_dim=320, t_dim=1280) -> None:
+    def __init__(self, in_channels=3, z_dec_channels=None, c0=320, c1=640, c2=1024, pe_dim=320, t_dim=1280, num_classes=0) -> None:
         super().__init__()
         if z_dec_channels is not None:
             in_channels += z_dec_channels
@@ -599,11 +599,17 @@ class ConsistencyDecoderUNet(nn.Module):
         ])
 
         self.output = ImageUnembedding(in_channels=c0)
+        # Constructed on CPU after all shared weights. Preserve the training stream.
+        self.embed_class = None
+        if num_classes:
+            with torch.random.fork_rng(devices=[]):
+                self.embed_class = nn.Embedding(num_classes + 1, t_dim)
+                nn.init.normal_(self.embed_class.weight, std=0.02)
     
     def get_last_layer_weight(self):
         return self.output.f.weight
 
-    def forward(self, x, t=None, z_dec=None) -> torch.Tensor:
+    def forward(self, x, t=None, z_dec=None, labels=None) -> torch.Tensor:
         if z_dec is not None:
             if z_dec.shape[-2] != x.shape[-2] or z_dec.shape[-1] != x.shape[-1]:
                 assert x.shape[-2] // z_dec.shape[-2] == x.shape[-1] // z_dec.shape[-1]
@@ -615,6 +621,8 @@ class ConsistencyDecoderUNet(nn.Module):
         if t is None:
             t = torch.zeros(x.shape[0], device=x.device)        
         t = self.embed_time(t)
+        if self.embed_class is not None:
+            t = t + self.embed_class(labels).to(t.dtype)
 
         skips = [x]
         for down in self.down:
@@ -634,7 +642,7 @@ class ConsistencyDecoderUNet(nn.Module):
         return self.output(x)
 
 
-# ---- models/diffusion/fm.py and samplers.py (verbatim, registry removed) ------------------------------------------------------------
+# ---- models/diffusion/fm.py and samplers.py (batched class CFG added, registry removed) ------------------------------------------------------------
 class FM:
     
     def __init__(self, sigma_min=1e-5, timescale=1.0):
@@ -698,6 +706,11 @@ class FM:
     ):
         if net_kwargs is None:
             net_kwargs = {}
+        if guidance != 1.0 and uncond_net_kwargs is None:
+            # Class CFG shares the latent. Both label and latent batches are packed once in decode.
+            pred = net(torch.cat((x_t, x_t)), t=t.repeat(2) * self.timescale, **net_kwargs)
+            null, cond = pred.float().chunk(2)
+            return null + guidance * (cond - null)
         pred = net(x_t, t=t * self.timescale, **net_kwargs)
         if guidance != 1.0:
             assert uncond_net_kwargs is not None
@@ -766,14 +779,19 @@ class DiTo(nn.Module):
     decoder sees z noised to a random tz by the same flow (zt = (1 - tz) z + sigma(tz) e) and its t is drawn from [tz, 1]
     ('suffix'), so the decoder learns to decode noisy latents too. decode(z): 50 Euler steps from noise.
     """
-    def __init__(self, size='B', img_size=128, zaug_p=0.1, render_n_steps=50):
+    def __init__(self, size='B', img_size=128, zaug_p=0.1, render_n_steps=50, num_classes=0, class_drop_prob=0.1):
         super().__init__()
+        if num_classes < 0 or not 0 <= class_drop_prob <= 1:
+            raise ValueError("Invalid num_classes or class_drop_prob")
+        self.num_classes = num_classes
+        self.class_drop_prob = class_drop_prob
+        self.class_generator = None
         cfg = DITO_SIZES[size]
         enc_kwargs = dict(default_configs['f8c4'], ch=cfg['enc_ch'])
         self.encoder = nn.Sequential(Encoder(**enc_kwargs), nn.Conv2d(4, 4, 1)) # make_vqgan_encoder('f8c4')
         self.z_shape = (4, img_size // 8, img_size // 8)
         self.z_layernorm = nn.LayerNorm(list(self.z_shape), elementwise_affine=False)
-        self.renderer = ConsistencyDecoderUNet(in_channels=3, z_dec_channels=4, c0=cfg['c0'], c1=cfg['c1'], c2=cfg['c2'], pe_dim=320, t_dim=1280)
+        self.renderer = ConsistencyDecoderUNet(in_channels=3, z_dec_channels=4, c0=cfg['c0'], c1=cfg['c1'], c2=cfg['c2'], pe_dim=320, t_dim=1280, num_classes=num_classes)
         self.diffusion = FM(timescale=1000.0)
         self.sampler = FMEulerSampler(self.diffusion)
         self.zaug_p, self.render_n_steps, self.size = zaug_p, render_n_steps, size
@@ -781,7 +799,23 @@ class DiTo(nn.Module):
     def encode(self, x):
         return self.z_layernorm(self.encoder(x))
 
-    def loss(self, x):
+    def _labels(self, x, labels):
+        if labels is None:
+            return torch.full((len(x),), self.num_classes, device=x.device, dtype=torch.long)
+        if not self.num_classes or labels.shape != (len(x),) or labels.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Expected one integer label per image on a conditional DiTo")
+        return labels.to(x.device)
+
+    def loss(self, x, labels=None):
+        kwargs = {}
+        if self.num_classes or labels is not None:
+            labels = self._labels(x, labels)
+            if self.training and self.class_drop_prob:
+                if self.class_generator is None or self.class_generator.device != x.device:
+                    self.class_generator = torch.Generator(device=x.device).manual_seed(torch.initial_seed() ^ 0xD170)
+                drop = torch.rand(len(x), device=x.device, generator=self.class_generator) < self.class_drop_prob
+                labels = labels.masked_fill(drop, self.num_classes)
+            kwargs['labels'] = labels
         z = self.encode(x)
         t = torch.rand(x.shape[0], device=x.device)
         if self.zaug_p and self.training: # noise synchronization (zaug, decoding loss 'suffix', zaug_tmax 1)
@@ -790,10 +824,22 @@ class DiTo(nn.Module):
             mask = (torch.rand(z.shape[0], device=z.device) < self.zaug_p).float()
             z = mask.view(-1, 1, 1, 1) * zt + (1 - mask).view(-1, 1, 1, 1) * z
             t = mask * (tz + (1 - tz) * torch.rand_like(tz)) + (1 - mask) * t
-        loss, t = self.diffusion.loss(self.renderer, x, t=t, net_kwargs={'z_dec': z}, return_loss_unreduced=True)
+        loss, t = self.diffusion.loss(self.renderer, x, t=t, net_kwargs=dict(z_dec=z, **kwargs), return_loss_unreduced=True)
         return loss.mean(), loss.detach(), t
 
     @torch.no_grad()
-    def decode(self, z, noise=None, n_steps=None):
+    def decode(self, z, noise=None, n_steps=None, labels=None, class_cfg=1.0):
+        """None or ID num_classes selects the learned null class. CFG never drops z."""
+        kwargs = {'z_dec': z}
+        guidance = 1.0
+        if self.num_classes or labels is not None:
+            y = self._labels(z, labels)
+            if class_cfg == 0:
+                y = torch.full_like(y, self.num_classes)
+            elif class_cfg != 1 and labels is not None:
+                guidance = class_cfg
+                kwargs['z_dec'] = torch.cat((z, z))
+                y = torch.cat((torch.full_like(y, self.num_classes), y))
+            kwargs['labels'] = y
         shape = (z.shape[0], 3, z.shape[2] * 8, z.shape[3] * 8)
-        return self.sampler.sample(self.renderer, shape, n_steps or self.render_n_steps, net_kwargs={'z_dec': z}, noise=noise)
+        return self.sampler.sample(self.renderer, shape, n_steps or self.render_n_steps, net_kwargs=kwargs, guidance=guidance, noise=noise)

@@ -1,7 +1,8 @@
 """
 Trains a DiTo tokenizer (dito_model.py: the paper's f8c4 diffusion autoencoder, from the official code) on a prepared pixel
 dataset, for the pixels-vs-latents allocation study. The objective, prediction target, latent LayerNorm, noise
-synchronization and decoder sampler are the paper's, unchanged; what differs is the study's setup:
+synchronization and decoder sampler follow the paper. --class_cond=True adds a label to the decoder time embedding,
+with independent --class_drop_prob=0.1. The encoder always takes images alone.
   data       the study's 128px center crops with random horizontal flips (data_jit.MemmapImages), optionally a nested class-
              stratified subset (--train_frac, subsets.py), so a tokenizer is trained on exactly its generator's images
   optimizer  Muon (match_rms_adamw) on the hidden conv filters and linear weights of encoder and decoder, AdamW on the rest:
@@ -24,6 +25,7 @@ import sys
 import json
 import math
 import time
+import copy
 from contextlib import nullcontext
 
 import numpy as np
@@ -45,6 +47,10 @@ runs_root = 'runs'
 out_dir = '' # default {runs_root}/{dataset}/dito-{size}/{changes}
 init_from = 'scratch' # or 'resume'
 size = 'B' # 'B' (paper), 'L' (paper), 'S' (half of B's UNet channels with the paper's encoder; not in the paper)
+class_cond = False
+class_drop_prob = 0.1
+data_workers = 0  # positive enables the shared pinned prefetcher
+data_prefetch = 3
 train_frac = 1.0
 batch_size = 64 # the paper's
 gradient_accumulation_steps = 1
@@ -104,7 +110,7 @@ val = MemmapImages(os.path.join(data_dir, 'val'))
 img_size = data.img_size
 dataset = os.path.basename(os.path.normpath(data_dir))
 if not out_dir:
-    keep = ('train_frac', 'optimizer_type', 'lr', 'aux_lr_mult', 'weight_decay', 'warmup_updates', 'zaug_p', 'batch_size')
+    keep = ('train_frac', 'optimizer_type', 'lr', 'aux_lr_mult', 'weight_decay', 'warmup_updates', 'zaug_p', 'batch_size', 'class_cond', 'class_drop_prob')
     changed = [f'{k}{config[k]:g}' if isinstance(config[k], float) else f'{k}{config[k]}' for k in keep if config[k] != _defaults[k]]
     out_dir = os.path.join(runs_root, dataset, f'dito-{size}', '_'.join(changed) or 'base')
 os.makedirs(out_dir, exist_ok=True)
@@ -117,7 +123,22 @@ if train_frac < 1:
     print(f"training subset: {train_frac:g} of the data, {len(train_rows):,} images (nested, class-stratified: {data_dir}/subsets/)")
 sampler = EpochSampler(len(data), batch_size, seed=seed, indices=train_rows)
 
-model = DiTo(size, img_size=img_size, zaug_p=zaug_p).to(device)
+if batch_size > sampler.n or gradient_accumulation_steps <= 0 or batch_size % gradient_accumulation_steps:
+    raise ValueError("Need a full batch divisible by gradient_accumulation_steps")
+num_classes = data.num_classes if class_cond else 0
+if class_cond:
+    if num_classes <= 0 or val.num_classes != num_classes:
+        raise ValueError("Inconsistent class counts")
+    for key in ('imagenet_index', 'classes'):
+        if key in data.meta and key in val.meta and data.meta[key] != val.meta[key]:
+            raise ValueError(f"Train and validation disagree on {key}")
+    for split in (data, val):
+        if split.labels.shape != (len(split),) or split.labels.min() < 0 or split.labels.max() >= num_classes:
+            raise ValueError("Invalid dataset labels")
+conditioning = dict(num_classes=num_classes, class_drop_prob=class_drop_prob)
+model = DiTo(size, img_size=img_size, zaug_p=zaug_p, **conditioning).to(device)
+if class_cond:
+    model.class_generator = torch.Generator(device=device).manual_seed(seed ^ 0xD170)
 n_enc = sum(p.numel() for p in model.encoder.parameters())
 n_dec = sum(p.numel() for p in model.renderer.parameters())
 
@@ -130,7 +151,8 @@ def _flops(fn):
 _x = torch.zeros(1, 3, img_size, img_size, device=device)
 _z = torch.zeros(1, *model.z_shape, device=device)
 enc_gflops = _flops(lambda: model.encode(_x))
-unet_gflops = _flops(lambda: model.renderer(_x, t=torch.full((1,), 500.0, device=device), z_dec=_z))
+_y = torch.zeros(1, device=device, dtype=torch.long) if class_cond else None
+unet_gflops = _flops(lambda: model.renderer(_x, t=torch.full((1,), 500.0, device=device), z_dec=_z, labels=_y))
 train_gflops = 3 * (enc_gflops + unet_gflops) # per training image (forward + backward ~ 3x forward)
 decode_gflops = decode_steps * unet_gflops
 print(f"DiTo-{size}: encoder {n_enc / 1e6:.1f}M, decoder UNet {n_dec / 1e6:.1f}M params; latent {model.z_shape}; "
@@ -138,7 +160,7 @@ print(f"DiTo-{size}: encoder {n_enc / 1e6:.1f}M, decoder UNet {n_dec / 1e6:.1f}M
       f"{decode_steps}-step decode {decode_gflops:.0f} GF")
 
 # optimizer groups
-aux_names = ('encoder.0.conv_in.', 'encoder.0.conv_out.', 'encoder.1.', 'renderer.embed_image.', 'renderer.output.', 'renderer.embed_time.')
+aux_names = ('encoder.0.conv_in.', 'encoder.0.conv_out.', 'encoder.1.', 'renderer.embed_image.', 'renderer.output.', 'renderer.embed_time.', 'renderer.embed_class.')
 muon_params, decay, no_decay = [], [], []
 for n, p in model.named_parameters():
     if optimizer_type == 'muon' and p.ndim >= 2 and not n.startswith(aux_names):
@@ -168,17 +190,46 @@ print(f"post-hoc EMA: sigma_rel {phema.stds} (each scored at every eval)" if phe
 print(f"checkpoints: resume point ckpt.pt every {resume_every} updates" + (f"; kept ckpt_<update>.pt + EMA snapshots every {eval_every} (evals)" if eval_every > 0 else ''))
 
 iter_num, train_seconds, fid_hist = 0, 0.0, []
+overhead_seconds = 0.0
 if init_from == 'resume':
     ck = torch.load(os.path.join(out_dir, 'ckpt.pt'), map_location=device, weights_only=False)
+    prior = ck.get('config', {})
+    if ck.get('num_classes', 0) != num_classes or (class_cond and ck.get('class_drop_prob') != class_drop_prob):
+        raise ValueError("Resume conditioning mismatch")
+    for key in ('size', 'optimizer_type', 'batch_size', 'gradient_accumulation_steps', 'seed', 'train_frac', 'zaug_p'):
+        if key in prior and prior[key] != config[key]:
+            raise ValueError(f"Resume mismatch for {key}")
+    if ck.get('train_images', sampler.n) != sampler.n or ck.get('img_size', img_size) != img_size:
+        raise ValueError("Resume dataset mismatch")
+    if class_cond and (ck.get('imagenet_index') != data.meta.get('imagenet_index') or 'sampler' not in ck):
+        raise ValueError("Resume class mapping or sampler mismatch")
+    if bool(ck.get('phema')) != bool(phema):
+        raise ValueError("Resume EMA mismatch")
+    overhead_seconds = ck.get('overhead_seconds', 0.0)
+    # A checkpoint cannot include the duration of its own write. Recover that
+    # measurement from the matching log entry when the write completed cleanly.
+    log_path = os.path.join(out_dir, 'train_log.jsonl')
+    if os.path.isfile(log_path):
+        with open(log_path) as log:
+            for line in log:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # interruption during append
+                if row.get('iter') == ck['iter_num'] and row.get('train_seconds') == ck.get('train_seconds'):
+                    overhead_seconds = row.get('overhead_seconds', overhead_seconds)
+    if 'cpu_rng' in ck:
+        torch.set_rng_state(ck['cpu_rng'].cpu())
+        if device_type == 'cuda':
+            torch.cuda.set_rng_state(ck['device_rng'].cpu(), device)
+    if class_cond:
+        model.class_generator.set_state(ck['class_rng'].cpu())
     model.load_state_dict(ck['model'])
     optimizer.load_state_dict(ck['optimizer'])
     iter_num, train_seconds, fid_hist = ck['iter_num'], ck.get('train_seconds', 0.0), ck.get('fid_hist', [])
     if phema is not None:
-        if ck.get('phema'):
-            phema.load_state(ck['phema'], device)
-            best_std = ck.get('best_std', best_std)
-        else:
-            print(f"warning: {out_dir}/ckpt.pt has no post-hoc EMA state: the EMAs start from the current weights at update {iter_num}")
+        phema.load_state(ck['phema'], device)
+        best_std = ck.get('best_std', best_std)
     if 'sampler' in ck: # exact data-order position
         sm = ck['sampler']
         sampler.epoch, sampler.pos, sampler.perm = sm['epoch'], sm['pos'], np.asarray(sm['perm'])
@@ -189,7 +240,7 @@ if init_from == 'resume':
     del ck
 
 with open(os.path.join(out_dir, 'config.json'), 'w') as f:
-    json.dump({**config, 'resolved': {'size': size, 'img_size': img_size, 'z_shape': list(model.z_shape), 'encoder_params': n_enc,
+    json.dump({**config, 'resolved': {**conditioning, 'size': size, 'img_size': img_size, 'z_shape': list(model.z_shape), 'encoder_params': n_enc,
                                        'decoder_params': n_dec, 'encode_gflops': enc_gflops, 'unet_gflops': unet_gflops,
                                        'train_gflops_per_image': train_gflops, 'decode_gflops': decode_gflops,
                                        'decode_steps': decode_steps, 'train_images': sampler.n, 'out_dir': out_dir}}, f, indent=2)
@@ -211,25 +262,36 @@ metrics = None # loaded at the first eval
 def batch_pixels(images_u8):
     return torch.from_numpy(np.asarray(images_u8)).to(device).permute(0, 3, 1, 2).float().div_(127.5).sub_(1)
 
-@torch.no_grad()
 def evaluate():
     global metrics
-    metrics = metrics or InceptionMetrics(device)
+    # Inception initialization and validation loss must not advance training RNGs.
+    devices = [_x.device.index] if device_type == 'cuda' else []
+    with torch.random.fork_rng(devices=devices):
+        metrics = metrics or InceptionMetrics(device)
+        torch.random.default_generator.manual_seed(seed)
+        if devices:
+            torch.cuda.default_generators[devices[0]].manual_seed(seed)
+        return evaluate_once()
+
+@torch.no_grad()
+def evaluate_once():
     model.eval()
     feats, mse, losses = [], 0.0, []
     g = torch.Generator(device=device).manual_seed(seed)
     for s in bar(range(0, len(eval_idx), 100), f'rFID-{len(eval_idx) / 1000:g}k: encode + {decode_steps}-step decode'):
-        x = batch_pixels(val.images[eval_idx[s:s + 100]])
+        rows = eval_idx[s:s + 100]
+        x = batch_pixels(val.images[rows])
+        y = torch.as_tensor(labels[rows], device=device) if class_cond else None
         with ctx:
             z = model.encode(x)
-            rec = model.decode(z, noise=torch.randn(x.shape, generator=g, device=device)).float().clamp(-1, 1)
-            losses.append(model.loss(x)[0].item())
+            rec = model.decode(z, labels=y, class_cfg=1.0, n_steps=decode_steps, noise=torch.randn(x.shape, generator=g, device=device)).float().clamp(-1, 1)
+            losses.append(model.loss(x, y)[1].sum().item())
         mse += ((rec - x) / 2).pow(2).mean(dim=(1, 2, 3)).sum().item()
         feats.append(metrics.features(to_uint8(rec))[0])
     model.train()
     rfid = frechet_distance(torch.cat(feats), ref_stats, device)
     psnr = 10 * math.log10(1 / (mse / len(eval_idx)))
-    return {'rfid': rfid, 'psnr': psnr, 'val_loss': float(np.mean(losses))}
+    return {'rfid': rfid, 'psnr': psnr, 'val_loss': sum(losses) / len(eval_idx)}
 
 def ema_state_dict(std):
     # the model's state dict with the parameters of the power EMA at sigma_rel std (buffers: the live model's)
@@ -243,12 +305,13 @@ def save_snapshots():
     os.makedirs(d, exist_ok=True)
     for std, ema in zip(phema.stds, phema.emas):
         path = os.path.join(d, f'phema-{iter_num:08d}-{std:.3f}.pt')
-        torch.save({'t': iter_num, 'std': std, 'params': _pnames, 'model': {n: e.detach().to('cpu', torch.bfloat16) for n, e in zip(_pnames, ema)}},
+        torch.save({**conditioning, 't': iter_num, 'std': std, 'params': _pnames, 'model': {n: e.detach().to('cpu', torch.bfloat16) for n, e in zip(_pnames, ema)}},
                    path + '.tmp')
         os.replace(path + '.tmp', path)
 
 def save(kept):
-    state = {'model': model.state_dict(), 'iter_num': iter_num, 'train_seconds': train_seconds, 'fid_hist': fid_hist, 'config': config,
+    state = {**conditioning, 'class_cond': class_cond, 'imagenet_index': data.meta.get('imagenet_index'),
+             'overhead_seconds': overhead_seconds, 'unet_gflops': unet_gflops, 'model': model.state_dict(), 'iter_num': iter_num, 'train_seconds': train_seconds, 'fid_hist': fid_hist, 'config': config,
              'size': size, 'img_size': img_size, 'zaug_p': zaug_p, 'decode_steps': decode_steps,
              'train_pflops': iter_num * batch_size * train_gflops / 1e6, 'train_gflops_per_image': train_gflops,
              'encode_gflops': enc_gflops, 'decode_gflops': decode_gflops, 'encoder_params': n_enc, 'decoder_params': n_dec,
@@ -260,19 +323,81 @@ def save(kept):
         kst = {k: v for k, v in state.items() if k != 'sampler'}
         if phema is not None:
             kst.update({'model': ema_state_dict(best_std), 'ema_std': best_std})
-        torch.save(kst, os.path.join(out_dir, f'ckpt_{iter_num}.pt'))
+        path = os.path.join(out_dir, f'ckpt_{iter_num}.pt')
+        torch.save(kst, path + '.tmp')
+        os.replace(path + '.tmp', path)
     if phema is not None:
         state.update({'phema': phema.state(), 'best_std': best_std})
+    state['cpu_rng'] = torch.get_rng_state()
+    if device_type == 'cuda':
+        state['device_rng'] = torch.cuda.get_rng_state(device)
+    if class_cond:
+        state['class_rng'] = model.class_generator.get_state()
     torch.save({**state, 'optimizer': optimizer.state_dict()}, os.path.join(out_dir, 'ckpt.pt.tmp'))
     os.replace(os.path.join(out_dir, 'ckpt.pt.tmp'), os.path.join(out_dir, 'ckpt.pt'))
 
 from jit_common import converged
 model.train()
-t_last = time.time()
-while True:
-    if iter_num > 0 and eval_every <= 0 and iter_num == max_updates:
-        save(kept=True)
-    if iter_num > 0 and eval_every > 0 and (iter_num % eval_every == 0 or iter_num == max_updates):
+
+def wall_time():
+    if device_type == 'cuda':
+        torch.cuda.synchronize(device)
+    return time.perf_counter()
+
+# Only the foreground sampler records consumption, including across epoch boundaries.
+prefetcher = None
+if data_workers > 0 and not hasattr(os, 'preadv'):
+    print("os.preadv unavailable, using synchronous data reads")
+elif data_workers > 0 and iter_num < max_updates:
+    from data_jit import Prefetcher
+    prefetcher = Prefetcher(data, copy.deepcopy(sampler), device, workers=data_workers, depth=data_prefetch)
+
+last_iter = iter_num
+t_last = wall_time()
+while iter_num < max_updates:
+    scale = min(1.0, iter_num / warmup_updates) if warmup_updates > 0 else 1.0
+    for opt in (optimizer.optimizers if optimizer_type == 'muon' else [optimizer]):
+        for gr in opt.param_groups:
+            gr['lr'] = gr['peak_lr'] * scale
+    idx = sampler.next()
+    if prefetcher is not None:
+        x_all, y_all = prefetcher.next()
+    else:
+        pixels, targets = data.get(idx)
+        x_all = batch_pixels(pixels)
+        y_all = torch.as_tensor(targets, device=device) if class_cond else None
+        flip = torch.rand(len(x_all), device=device) < 0.5
+        x_all = torch.where(flip.view(-1, 1, 1, 1), x_all.flip(-1), x_all)
+    tot = 0.0
+    micro = batch_size // gradient_accumulation_steps
+    for start in range(0, batch_size, micro):
+        x = x_all[start:start + micro]
+        y = y_all[start:start + micro] if class_cond else None
+        with ctx:
+            loss = model.loss(x, y)[0]
+        (loss / gradient_accumulation_steps).backward()
+        tot += loss.detach() / gradient_accumulation_steps
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    if phema is not None:
+        phema.update(model.parameters(), iter_num + 1) # t = optimizer steps taken, counting this one
+    iter_num += 1
+    final = iter_num == max_updates
+    do_eval = eval_every > 0 and (final or iter_num % eval_every == 0)
+    checkpoint = final or do_eval or (resume_every > 0 and iter_num % resume_every == 0)
+    if not checkpoint and iter_num % log_interval:
+        continue
+
+    boundary = wall_time()
+    elapsed = boundary - t_last
+    train_seconds += elapsed
+    rate = batch_size * (iter_num - last_iter) / elapsed
+    last_iter = iter_num
+    tot = tot.item()
+    if not math.isfinite(tot):
+        raise RuntimeError(f'loss is {tot} at update {iter_num}')
+    print(f"update {iter_num}: loss {tot:.4f}, {rate:.0f} img/s, lr x{scale:.2f}")
+    if do_eval:
         if phema is None:
             r = evaluate()
         else: # every tracked EMA, swapped into the model in turn; the curve takes the best
@@ -296,7 +421,7 @@ while True:
         print(f"update {iter_num}: rFID-{len(eval_idx) / 1000:g}k {r['rfid']:.2f}, PSNR {r['psnr']:.2f} dB, val loss {r['val_loss']:.4f}; "
               f"training {pf:,.1f} PFLOPs, {train_seconds / 3600:.2f} h")
         with open(os.path.join(out_dir, 'eval_log.jsonl'), 'a') as f:
-            f.write(json.dumps({'iter': iter_num, 'train_pflops': pf, 'train_hours': train_seconds / 3600, **r}) + '\n')
+            f.write(json.dumps({'iter': iter_num, 'train_pflops': pf, 'train_seconds': train_seconds, 'train_hours': train_seconds / 3600, **r}) + '\n')
         if settle_tol > 0:
             import predict_fid
             # floor: real held-out images' FID at the eval's sample count ({data_dir}/fid_real_{n}k.json, latent_rfid.py --real_only)
@@ -320,42 +445,19 @@ while True:
                 print(f"convergence check (rFID): {detail}" + (" -> converged, stopping" if conv else ""))
             if conv:
                 max_updates = iter_num
-        save(kept=True)
-        t_last = time.time()
-    elif iter_num > 0 and resume_every > 0 and iter_num % resume_every == 0 and iter_num < max_updates:
-        _ts = time.time()
-        save(kept=False) # resume point only
-        print(f"update {iter_num}: resume checkpoint saved ({time.time() - _ts:.1f}s)")
-        t_last = time.time() # (the save is not counted in the throughput)
-    if iter_num >= max_updates:
-        break
-    scale = min(1.0, iter_num / warmup_updates) if warmup_updates > 0 else 1.0
-    for opt in (optimizer.optimizers if optimizer_type == 'muon' else [optimizer]):
-        for gr in opt.param_groups:
-            gr['lr'] = gr['peak_lr'] * scale
-    idx = np.sort(sampler.next())
-    x_all = batch_pixels(data.images[idx])
-    flip = torch.rand(len(x_all), device=device) < 0.5
-    x_all = torch.where(flip.view(-1, 1, 1, 1), x_all.flip(-1), x_all)
-    tot = 0.0
-    for x in x_all.chunk(gradient_accumulation_steps):
-        with ctx:
-            loss = model.loss(x)[0]
-        (loss / gradient_accumulation_steps).backward()
-        tot += loss.item() / gradient_accumulation_steps
-    optimizer.step()
-    optimizer.zero_grad(set_to_none=True)
-    if phema is not None:
-        phema.update(model.parameters(), iter_num + 1) # t = optimizer steps taken, counting this one
-    iter_num += 1
-    if iter_num % log_interval == 0:
-        now = time.time()
-        dt = (now - t_last) / log_interval
-        train_seconds += now - t_last
-        t_last = now
-        if not math.isfinite(tot):
-            raise RuntimeError(f'loss is {tot} at update {iter_num}')
-        print(f"update {iter_num}: loss {tot:.4f}, {batch_size / dt:.0f} img/s, lr x{scale:.2f}")
-        with open(os.path.join(out_dir, 'train_log.jsonl'), 'a') as f:
-            f.write(json.dumps({'iter': iter_num, 'loss': tot, 'imgs_per_sec': batch_size / dt, 'train_hours': train_seconds / 3600}) + '\n')
+    eval_seconds = wall_time() - boundary if do_eval else 0.0
+    overhead_seconds += eval_seconds
+    save_seconds = 0.0
+    if checkpoint:
+        start_save = wall_time()
+        save(kept=do_eval or final)
+        save_seconds = wall_time() - start_save
+        overhead_seconds += save_seconds
+        print(f"update {iter_num}: training {train_seconds:.2f}s, eval and snapshots {eval_seconds:.2f}s, checkpoint {save_seconds:.2f}s")
+    with open(os.path.join(out_dir, 'train_log.jsonl'), 'a') as f:
+        f.write(json.dumps(dict(iter=iter_num, loss=tot, imgs_per_sec=rate, train_hours=train_seconds / 3600,
+                                train_seconds=train_seconds, eval_seconds=eval_seconds,
+                                checkpoint_seconds=save_seconds, overhead_seconds=overhead_seconds)) + '\n')
+    t_last = wall_time()
+    overhead_seconds += t_last - boundary - eval_seconds - save_seconds
 print(f"done: {out_dir} at update {iter_num}")

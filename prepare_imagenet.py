@@ -60,11 +60,13 @@ def process_shard(shard_path):
             n += 1
             if os.path.exists(dst):
                 continue
+            tmp = dst + '.part' # write then rename: an interrupted run never leaves a truncated file that a rerun would skip
             if args.short_side <= 0:
-                with open(dst, 'wb') as f:
+                with open(tmp, 'wb') as f:
                     f.write(image['bytes'])
             else:
-                resize(Image.open(io.BytesIO(image['bytes'])).convert('RGB')).save(dst, quality=args.quality)
+                resize(Image.open(io.BytesIO(image['bytes'])).convert('RGB')).save(tmp, format='JPEG', quality=args.quality)
+            os.replace(tmp, dst)
     return split, n
 
 def prepare_hf():

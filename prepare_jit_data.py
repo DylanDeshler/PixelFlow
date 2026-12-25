@@ -67,7 +67,7 @@ def process(chunk):
         with Image.open(path) as img:
             images[start + i] = np.asarray(center_crop_arr(img.convert('RGB'), args.img_size))
     images.flush()
-    return len(paths)
+    return start, len(paths)
 
 classes, imagenet_index, samples = list_samples()
 n_total = len(samples)
@@ -79,14 +79,24 @@ if __name__ == '__main__':
     print(f"{args.subset} {args.split}: {len(classes)} classes, {n_total:,} images at {args.img_size}px "
           f"({n_total * args.img_size ** 2 * 3 / 1e9:.1f} GB)")
 
-    np.memmap(os.path.join(args.out_dir, 'images.u8'), dtype=np.uint8, mode='w+',
-              shape=(n_total, args.img_size, args.img_size, 3)).flush()
+    # Resumable: finished chunks are journaled after their pixels are flushed, so a rerun only fills the rest.
+    image_path = os.path.join(args.out_dir, 'images.u8')
+    journal = os.path.join(args.out_dir, 'images.u8.chunks')
+    nbytes = n_total * args.img_size ** 2 * 3
+    done = set()
+    if os.path.exists(journal) and os.path.exists(image_path) and os.path.getsize(image_path) == nbytes:
+        done = {int(x) for x in open(journal).read().split()}
+        print(f"resuming: {len(done)} chunks already written")
+    else:
+        np.memmap(image_path, dtype=np.uint8, mode='w+', shape=(n_total, args.img_size, args.img_size, 3)).flush()
+        open(journal, 'w').close()
     paths = [p for p, _ in samples]
     chunk_size = 1000
-    chunks = [(s, paths[s:s + chunk_size]) for s in range(0, n_total, chunk_size)]
-    with Pool(args.workers) as pool:
-        with tqdm(total=n_total) as pbar:
-            for n in pool.imap_unordered(process, chunks):
+    chunks = [(s, paths[s:s + chunk_size]) for s in range(0, n_total, chunk_size) if s not in done]
+    with Pool(args.workers) as pool, open(journal, 'a') as log:
+        with tqdm(total=n_total, initial=n_total - sum(len(c[1]) for c in chunks)) as pbar:
+            for s, n in pool.imap_unordered(process, chunks):
+                log.write(f'{s}\n'); log.flush(); os.fsync(log.fileno())
                 pbar.update(n)
 
     np.save(os.path.join(args.out_dir, 'labels.npy'), np.array([l for _, l in samples], dtype=np.int16))

@@ -185,6 +185,9 @@ probe_ts = '1.0,0.75,0.5,0.25,0.1'
 probe_train_images = 10000
 probe_val_images = 5000
 eval_loss_images = 4096
+paired_latent = False # paired data, diffusion draws and synchronized timing for tokenizer comparisons
+dito_class_cfg = 1.0 # independent of the latent generator CFG
+dito_steps = 0 # 0 uses the checkpoint default
 decode = 'vae' # 'vae' (the latents' VAE) or 'debug' (no VAE: the first 3 latent channels upsampled, for CPU smoke tests only)
 save_every_epochs = 1
 keep_ckpt_every_epochs = 0 # also keep ckpt_{iter}.pt (EMA1 weights only) for later guided sweeps (--eval_ckpt); 0 = off
@@ -320,12 +323,26 @@ if budget_pflops > 0 or max_updates > 0 or keep_at:
 SCALE = lmeta['scale']
 vae_model = load_vae(vae, device) if decode == 'vae' else None
 img_size_px = lmeta.get('img_size', pix.img_size)
+def decode_latents(z, labels):
+    if getattr(vae_model, 'dito_classes', 0):
+        return vae_model.decode_img(z, labels=labels, class_cfg=dito_class_cfg, n_steps=dito_steps or None)
+    if dito_steps:
+        return vae_model.decode_img(z, n_steps=dito_steps)
+    return vae_model.decode_img(z)
+
 if vae_model is not None:
+    if (dito_steps < 0 or (dito_steps and not hasattr(vae_model, 'dito_record'))
+            or not np.isfinite(dito_class_cfg) or dito_class_cfg < 0
+            or (dito_class_cfg != 1 and not getattr(vae_model, 'dito_classes', 0))):
+        raise ValueError('Invalid DiTo decoder overrides')
+    if getattr(vae_model, 'dito_classes', 0) and (vae_model.dito_classes != num_classes
+            or vae_model.dito_index != pix.meta.get('imagenet_index')):
+        raise ValueError('DiTo checkpoint class mapping mismatch')
     _x = torch.randn(1, 3, img_size_px, img_size_px, device=device)
     vae_cost = dict(vae_encoder_params=sum(p.numel() for n, p in vae_model.named_parameters() if n.startswith(('encoder', 'quant_conv'))),
                     vae_decoder_params=sum(p.numel() for n, p in vae_model.named_parameters() if n.startswith(('decoder', 'post_quant_conv', 'renderer'))),
                     vae_encode_gflops=_flops(lambda: vae_model.encode_mean(_x)),
-                    vae_decode_gflops=_flops(lambda: vae_model.decode_img(torch.randn(1, C, H, W, device=device))))
+                    vae_decode_gflops=_flops(lambda: decode_latents(torch.randn(1, C, H, W, device=device), torch.zeros(1, dtype=torch.long, device=device))))
 else:
     vae_cost = dict(vae_encoder_params=0, vae_decoder_params=0, vae_encode_gflops=0.0, vae_decode_gflops=0.0)
 n_encoded = n_train * 2 # the training images this run uses, both flips (prepare_latents.py encodes both); held-out encodings are evaluation, not training
@@ -502,11 +519,11 @@ def ema_weights(which):
 
 # decoding latents to images for FID
 if decode == 'vae':
-    def to_images(z):
+    def to_images(z, labels):
         with ctx:
-            return vae_model.decode_img(z / SCALE).float().clamp(-1, 1)
+            return decode_latents(z / SCALE, labels).float().clamp(-1, 1)
 else: # CPU smoke tests only
-    def to_images(z):
+    def to_images(z, labels):
         x = torch.nn.functional.interpolate(z[:, :3], scale_factor=lmeta['img_size'] // H, mode='nearest')
         return torch.tanh(x)
 
@@ -526,26 +543,12 @@ class LatentSampler:
         self.training = mode
         net.train(mode)
 
-    def velocity(self, z, t, labels):
-        tt = torch.full((len(z),), float(t), device=z.device)
-        low, high = self.cfg_interval
-        if self.cfg_scale == 1.0 or not (t < high and (low == 0 or t > low)):
-            return net_v(z, tt, labels).float()
-        both = net_v(torch.cat([z, z]), torch.cat([tt, tt]), torch.cat([labels, torch.full_like(labels, num_classes)])).float()
-        vc, vu = both.chunk(2)
-        return vu + self.cfg_scale * (vc - vu)
-
     @torch.no_grad()
     def generate(self, labels):
+        from dito_sampling import integrate
         z = noise_scale * torch.randn(len(labels), C, H, W, device=labels.device)
-        ts = torch.linspace(0.0, 1.0, self.steps + 1).tolist()
-        for i in range(self.steps):
-            t, t1 = ts[i], ts[i + 1]
-            v = self.velocity(z, t, labels)
-            if i < self.steps - 1 and self.method == 'heun': # Heun except the last step (Euler), as JiT
-                v = 0.5 * (v + self.velocity(z + (t1 - t) * v, t1, labels))
-            z = z + (t1 - t) * v
-        return to_images(z)
+        z = integrate(net_v, z, labels, num_classes, self.steps, self.cfg_scale, self.cfg_interval, self.method)
+        return to_images(z, labels)
 sampler_model = LatentSampler()
 
 ref_path = os.path.join(data_dir, 'fid_stats_jit.npz')
@@ -766,7 +769,15 @@ if iter_num > 0: # resumed / branched: fresh data order and noise, not a replay 
 rng = np.random.default_rng(seed + iter_num)
 pool = ThreadPoolExecutor(1) # reads the next batch while the GPU trains on this one
 fetch = lambda: train_data.get(sampler.next(), flip=True, rng=rng)
-pending = pool.submit(fetch)
+if paired_latent:
+    from dito_sampling import PairedBatches
+    paired_fetch = PairedBatches(train_data, seed, batch_size, train_rows)
+    paired_rng = torch.Generator(device=device)
+    if t_sampling != 'uniform' or dropout != 0:
+        raise ValueError('paired_latent requires uniform t and zero network dropout')
+def request_batch(step):
+    return pool.submit(paired_fetch, step) if paired_latent else pool.submit(fetch)
+pending = request_batch(iter_num)
 eval_iters, save_iters = eval_every_epochs * iters_per_epoch, save_every_epochs * iters_per_epoch
 from jit_common import fid_history, converged
 # the convergence rule's curve: the in-loop guided FID (what the study decides on) when it is measured, else the unguided FID
@@ -782,6 +793,7 @@ if iter_num > 0 and os.path.isdir(os.path.join(out_dir, 'diagnostics')): # the p
 settle_preds = [predict_fid.predict(hist_gfid[:i], settle_target_epochs, pred_floor()) for i in range(1, len(hist_gfid) + 1)]
 params = list(net.parameters())
 t_last = time.time()
+timing_step = iter_num
 while True:
     if iter_num > 0 and (iter_num % eval_iters == 0 or iter_num == max_iters or iter_num in keep_at):
         _fid = evaluate(iter_num)
@@ -818,18 +830,23 @@ while True:
         save_phema_snapshots()
     if iter_num > 0 and (iter_num % save_iters == 0 or iter_num == max_iters or iter_num in keep_at or iter_num % eval_iters == 0):
         save_checkpoint()
+        if paired_latent:
+            t_last = time.time()
     if iter_num >= max_iters:
         break
     for g in optimizer.param_groups:
         g['lr'] = g['peak_lr'] * get_lr(iter_num) / lr
     x_np, y_np = pending.result()
-    pending = pool.submit(fetch)
+    pending = request_batch(iter_num+1)
     x_all = torch.from_numpy(x_np).to(device, non_blocking=True)
     y_all = torch.from_numpy(y_np).to(device, non_blocking=True)
+    if paired_latent:
+        paired_rng.manual_seed(seed + 7919*(iter_num+1))
     for x, y in zip(x_all.chunk(gradient_accumulation_steps), y_all.chunk(gradient_accumulation_steps)): # micro-batches (1 = the whole batch)
-        y = torch.where(torch.rand(len(y), device=device) < label_drop_prob, torch.full_like(y, num_classes), y)
-        t = sample_t(len(x)).view(-1, 1, 1, 1)
-        e = torch.randn_like(x) * noise_scale
+        draws = paired_rng if paired_latent else None
+        y = torch.where(torch.rand(len(y), device=device, generator=draws) < label_drop_prob, torch.full_like(y, num_classes), y)
+        t = (torch.rand(len(x), device=device, generator=draws) if paired_latent else sample_t(len(x))).view(-1, 1, 1, 1)
+        e = (torch.empty_like(x).normal_(generator=draws) if paired_latent else torch.randn_like(x)) * noise_scale
         with ctx:
             v_hat = net_v(t * x + (1 - t) * e, t.flatten(), y)
             if loss_weighter is not None: # learned per-level weight on the per-sample v-loss (train_jit.py's residual is the same v - v_hat)
@@ -850,9 +867,13 @@ while True:
     if phema is not None:
         phema.update(params, iter_num + 1) # t = optimizer steps taken, counting this one
     iter_num += 1
-    if iter_num % log_interval == 0:
+    if iter_num % log_interval == 0 or (paired_latent and (iter_num % save_iters == 0 or
+            iter_num % eval_iters == 0 or iter_num == max_iters or iter_num in keep_at)):
+        if paired_latent and device_type == 'cuda':
+            torch.cuda.synchronize()
         now = time.time()
-        dt = (now - t_last) / log_interval
+        dt = (now - t_last) / (iter_num - timing_step)
+        timing_step = iter_num
         train_seconds += now - t_last
         t_last = now
         lossf = loss.item()
