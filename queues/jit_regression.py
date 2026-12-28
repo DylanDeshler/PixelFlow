@@ -73,6 +73,11 @@ def atomic(path, text):
 
 
 def run_job(cmd, log, cwd=ROOT):
+    # NPROC > 1 (env): launch the trainers on that many local GPUs with torchrun (DDP). The recorded command (claim) keeps
+    # the plain launcher, so a run can move between single- and multi-GPU hosts and resume.
+    n = int(os.environ.get('NPROC', '1'))
+    if n > 1 and len(cmd) > 1 and cmd[1] in ('train_jit.py', 'train_latent.py'):
+        cmd = [str(Path(cmd[0]).parent/'torchrun'), '--standalone', f'--nproc-per-node={n}', *cmd[1:]]
     print('+', shlex.join(cmd), flush=True)
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open('a') as stream:
