@@ -1,5 +1,5 @@
 {
-  "frozen_utc": "2026-12-28T00:40Z",
+  "frozen_utc": "2026-12-28T00:31Z",
   "target": "runs/pixel_frontier/w768 (pixel B, 155.72M params, v5 recipe, B-ref lr 2e-4, tau 25), power02 FID-10K with 2K CFG search",
   "inputs": "v5 pixel cells W192/W256/S at epochs 35/65/100 (FID-10K): 36.91/27.26/23.90, 26.22/18.48/16.01, 17.27/14.05/13.49",
   "primary_form": "FID = E + A N^-a + B N^-c T^-b (N params in M, T epochs); log-RMS 0.020 on 9 points",
