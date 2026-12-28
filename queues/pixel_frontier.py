@@ -3,7 +3,8 @@ chose (B-ref lr 2e-4, tau 25 = W192 search trial 4), at each width, with the ide
 100 epochs at batch 1024, power02 FID-10K at epochs 35/65/100 with the 2K CFG search).
 
 W192 and S already exist (search trial 4 and its S validation run) and are only recorded. New widths train here; heads stay 64
-wide. B (768) is held out until the pixel forecast is frozen. Resumable. Writes runs/pixel_frontier/cells.json.
+wide. Widths to train come from argv (default 256); B (768) runs as `pixel_frontier.py 768` (queues/pixel_b.sh), its forecast
+frozen before any of its evals is read. Resumable. Writes runs/pixel_frontier/cells.json.
 """
 import json
 import re
@@ -19,7 +20,7 @@ jobs = ms.jobs
 ROOT = jobs.ROOT/'runs/pixel_frontier'
 TRIAL = 4                                  # the setting: B-ref lr 2e-4, tau 25
 EXISTING = {192: v.SEARCH/f'trial_{TRIAL:03d}/constant', 384: v.ROOT/f'trial{TRIAL:03d}_low_lr'}
-NEW = [256]                                # widths to train now
+NEW = [int(a) for a in sys.argv[1:]] or [256]  # widths to train now
 
 
 def command(run, point, width):
@@ -61,6 +62,9 @@ def main():
     row = {r['trial']: r for r in json.loads((v.SEARCH/'ranking.json').read_text())}[TRIAL]
     point = [row['reference_lr'], row['tau_epochs']]
     cells = [dict(width=w, run=str(run), point=point, source='existing', scores=scores(run)) for w, run in EXISTING.items()]
+    for w in sorted({256, *NEW} - set(NEW)): # earlier new cells already scored here
+        if (ROOT/f'w{w}/result.json').exists():
+            cells.append(dict(width=w, run=str(ROOT/f'w{w}'), point=point, source='new', scores=json.loads((ROOT/f'w{w}/result.json').read_text())))
     for w in NEW:
         run = ROOT/f'w{w}'
         result = run/'result.json'
