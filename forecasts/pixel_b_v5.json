@@ -1,0 +1,10 @@
+{
+  "frozen_utc": "2026-12-28T00:40Z",
+  "target": "runs/pixel_frontier/w768 (pixel B, 155.72M params, v5 recipe, B-ref lr 2e-4, tau 25), power02 FID-10K with 2K CFG search",
+  "inputs": "v5 pixel cells W192/W256/S at epochs 35/65/100 (FID-10K): 36.91/27.26/23.90, 26.22/18.48/16.01, 17.27/14.05/13.49",
+  "primary_form": "FID = E + A N^-a + B N^-c T^-b (N params in M, T epochs); log-RMS 0.020 on 9 points",
+  "forecast": {"35": 13.20, "65": 12.25, "100": 11.95},
+  "alternatives": {"multiplicative E + A N^-a T^-b (rms 0.042)": {"35": 11.68, "65": 11.19, "100": 10.97},
+                   "additive E + A N^-a + B T^-b (rms 0.076, misfits)": {"35": 18.25, "65": 12.56, "100": 11.01}},
+  "caveat": "Fit on W192+W256 only, every form over-predicts S at e100 (9.1-9.7 vs actual 13.49): width returns flatten faster than the fits assume, so the forecast likely leans optimistic. Pass/fail: B e100 within 11.95 +/- 1.5."
+}
