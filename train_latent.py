@@ -115,6 +115,8 @@ cooldown_from = -1 # >= 0: from this update on, the lr decays linearly to 0 over
 cooldown_updates = 0 # cooldown branched from a constant-lr run's checkpoint)
 mup_base_width = 0 # muP-style width transfer, as train_jit.py (0 = off): fan-in-scaled matrices lr x base / width, wd x width / base
 mup_muon = 'spectral' # the Muon matrices' width rule, as train_jit.py: 'spectral' = lr x sqrt(base / width), wd x sqrt(width / base); 'adam' = before 2026-12-17
+width_init = False # B-anchored init as train_jit.py's jit_width_transfer (jit_width.initialize): t_embedder.mlp.2 x sqrt(768 / width) and the
+                   # bottleneck patch projection x sqrt((128 + width) / (128 + 768)); needs mup_base_width=768. Opt-in, so older runs resume unchanged
 aux_lr_mult = 1.0 # with Muon: the AdamW groups' lr (embeddings incl. the class-prefix table, patch embedding, readout, norms, biases) = lr x this
 phema_stds = '' # post-hoc EMA (phema.py): power-function EMAs to track, e.g. '0.05,0.10', snapshotted every epoch and at the milestones
 phema_dtype = 'float32'
@@ -302,6 +304,14 @@ net = JiT(input_size=H, patch_size=patch_size, in_channels=C, hidden_size=hidden
           adaln_single=adaln_single, attn_gate=attn_gate, kv_prefix_len=kv_prefix_len, kv_prefix_start=kv_prefix_start,
           kv_prefix_class_tokens=kv_prefix_class_tokens).to(device)
 net.attn_res_chunk = attn_res_chunk
+if width_init: # before the EMA copies and any checkpoint load (a resume overwrites the weights anyway)
+    import jit_width
+    assert mup_base_width == jit_width.BASE and mup_muon == 'spectral', 'width_init is the B-anchored rule: --mup_base_width=768, spectral Muon'
+    assert tuple(net.x_embedder.proj2.weight.shape[1:]) == (128, 1, 1), 'width_init expects the 128-channel bottleneck patch embedder'
+    if hidden_size != jit_width.BASE:
+        with torch.no_grad():
+            net.t_embedder.mlp[2].weight.mul_((jit_width.BASE / hidden_size) ** 0.5)
+            net.x_embedder.proj2.weight.mul_(((128 + hidden_size) / (128 + jit_width.BASE)) ** 0.5)
 print(f"network: JiT blocks, {depth} x {hidden_size}, {(H // patch_size) * (W // patch_size)} tokens of {patch_size}x{patch_size}x{C} latent patches, "
       f"{sum(p.numel() for p in net.parameters()) / 1e6:.1f}M params")
 loss_weighter = LossWeighting(noise_scale, t_weight='learned', normalize_learned=loss_weight_normalize).to(device) if loss_t_weight == 'learned' else None
