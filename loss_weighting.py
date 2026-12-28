@@ -119,8 +119,12 @@ class LossWeighting(nn.Module):
     @torch.no_grad()
     def _update(self, b, plain, weighted):
         cnt = torch.zeros(self.bins, device=b.device).scatter_add_(0, b, torch.ones_like(plain))
-        mp = torch.zeros(self.bins, device=b.device).scatter_add_(0, b, plain) / cnt.clamp_min(1)
-        mw = torch.zeros(self.bins, device=b.device).scatter_add_(0, b, weighted) / cnt.clamp_min(1)
+        sums = torch.stack([cnt, torch.zeros_like(cnt).scatter_add_(0, b, plain),
+                            torch.zeros_like(cnt).scatter_add_(0, b, weighted)])
+        if getattr(self, 'distributed_training', False):
+            torch.distributed.all_reduce(sums)
+        cnt, mp, mw = sums
+        mp, mw = mp / cnt.clamp_min(1), mw / cnt.clamp_min(1)
         hit = cnt > 0
         d = self.decay
         self.ema_plain.copy_(torch.where(hit, torch.where(self.seen, d * self.ema_plain + (1 - d) * mp, mp), self.ema_plain))
@@ -148,7 +152,11 @@ class LossWeighting(nn.Module):
                 # loss's scale (gradient clipping and AdamW behave as without the weighting); u learns from its own term,
                 # L e^-u + u with L detached, exactly as in EDM2 (e^u -> E[L | t])
                 w = torch.exp(-u).detach()
-                return (per * (w / w.mean())).mean() + (per.detach() * torch.exp(-u) + u).mean()
+                mean = w.mean()
+                if self.training and getattr(self, 'distributed_training', False):
+                    torch.distributed.all_reduce(mean)
+                    mean /= torch.distributed.get_world_size()
+                return (per * (w / mean)).mean() + (per.detach() * torch.exp(-u) + u).mean()
             per = per / torch.exp(u) + u # EDM2's form: the model's gradient scaled by e^-u (~10-25x on ImageNet's v-loss)
         return per.mean()
 

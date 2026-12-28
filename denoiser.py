@@ -54,16 +54,26 @@ class Denoiser(nn.Module):
             z = self.P_mean + torch.where(right, h * self.P_std_right, -h * self.P_std)
         return torch.sigmoid(z)
 
-    def forward(self, x, labels, *, streams=None):
+    def forward(self, x, labels, *, streams=None, shard=None):
         if streams is None:
             labels_dropped = self.drop_labels(labels) if self.training else labels
             t = self.sample_t(x.size(0), device=x.device)
             e = torch.randn_like(x)
         else:
             label_gen, time_gen, noise_gen = streams
-            labels_dropped = self.drop_labels(labels, label_gen) if self.training else labels
-            t = self.sample_t(x.size(0), device=x.device, generator=time_gen)
-            e = torch.empty_like(x).normal_(generator=noise_gen)
+            if shard is None:
+                labels_dropped = self.drop_labels(labels, label_gen) if self.training else labels
+                t = self.sample_t(x.size(0), device=x.device, generator=time_gen)
+                e = torch.empty_like(x).normal_(generator=noise_gen)
+            else:
+                # Draw in the original global shape and memory format so replay survives
+                # changing GPU count, even for channels-last CUDA normal_ kernels.
+                n, rows = shard.microbatch, shard.rows
+                drop = torch.rand(n, device=x.device, generator=label_gen)[rows] < self.label_drop_prob
+                labels_dropped = torch.where(drop, self.num_classes, labels) if self.training else labels
+                t = self.sample_t(n, device=x.device, generator=time_gen)[rows]
+                fmt = torch.channels_last if x.is_contiguous(memory_format=torch.channels_last) else torch.contiguous_format
+                e = torch.empty((n,*x.shape[1:]), device=x.device, dtype=x.dtype, memory_format=fmt).normal_(generator=noise_gen)[rows]
         t = t.view(-1, *([1] * (x.ndim - 1)))
         e = e * self.noise_scale
 

@@ -1,4 +1,6 @@
 """
+Use torchrun --standalone --nproc-per-node=2 train_latent.py for DDP. batch_size is the global optimizer batch. See DDP.md.
+
 Latent-space baseline: a SiT-style flow-matching transformer on Stable Diffusion VAE latents (prepare_latents.py), at the
 same scale as JiT-B/16 on 128px pixels, evaluated exactly like train_jit.py (FID-10k with the same seed and sampler, the
 same probes, the same diagnostic file names), so pixel and latent runs compare directly.
@@ -193,6 +195,8 @@ save_every_epochs = 1
 keep_ckpt_every_epochs = 0 # also keep ckpt_{iter}.pt (EMA1 weights only) for later guided sweeps (--eval_ckpt); 0 = off
 log_interval = 100
 seed = 0
+from train_distributed import Distributed, bind_cuda
+bind_cuda()
 device = 'cuda'
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float32'
 compile = True
@@ -211,6 +215,16 @@ for k, v in RECIPES[recipe].items(): # the recipe fills what wasn't set explicit
     if globals()[k] in ('', -1.0):
         globals()[k] = v
 config = {k: globals()[k] for k in config_keys}
+if gradient_accumulation_steps < 1:
+    raise ValueError('gradient_accumulation_steps must be positive')
+if batch_size % gradient_accumulation_steps:
+    raise ValueError('batch_size must be divisible by gradient_accumulation_steps')
+ddp = Distributed(device, batch_size // gradient_accumulation_steps)
+device = ddp.device
+if ddp.active:
+    if not ddp.primary:
+        print = lambda *args, **kwargs: None
+    print(f'DDP: {ddp.world} ranks, {ddp.local} images per rank per microstep')
 assert data_dir, 'pass --data_dir (the prepared pixel dataset; latents from prepare_latents.py)'
 assert t_sampling in ('logit_normal', 'uniform') and optimizer_type in ('muon', 'adamw')
 from latent_vae import load_vae, short_of
@@ -233,8 +247,9 @@ if not out_dir: # pixel runs' naming (jit_common's short tokens); size in the mo
     out_dir = os.path.join(runs_root, dataset, model_dir, '_'.join([recipe] + changed))
 os.makedirs(os.path.join(out_dir, 'diagnostics'), exist_ok=True)
 print(f"data: {data_dir} (latents {latent_dir}: {C} x {H} x {W}, {lmeta['vae']})\nrun:  {out_dir}")
-with open(os.path.join(out_dir, 'config.json'), 'w') as f:
-    json.dump(config, f, indent=2)
+if ddp.primary:
+    with open(os.path.join(out_dir, 'config.json'), 'w') as f:
+        json.dump(config, f, indent=2)
 
 torch.manual_seed(seed)
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -260,9 +275,10 @@ class LatentData:
     def get(self, idx, flip, rng=None):
         # a batch of latents (float32 numpy [B, C, H, W]) and labels; flip: a random flip per sample (the stored flipped copy)
         idx = np.sort(idx)
-        z = np.asarray(self.z[idx]) # [B, 2, C, H, W]
         f = rng.integers(0, 2, len(idx)) if flip else np.zeros(len(idx), dtype=np.int64)
-        return z[np.arange(len(idx)), f].astype(np.float32), self.labels[idx]
+        if flip and ddp.active:
+            idx, f = ddp.split(idx), ddp.split(f)
+        return self.z[idx, f].astype(np.float32), self.labels[idx]
 train_data = LatentData(os.path.join(latent_dir, 'train'), pix.labels)
 val_pix = MemmapImages(os.path.join(data_dir, 'val'))
 val_data = LatentData(os.path.join(latent_dir, 'val'), val_pix.labels)
@@ -321,7 +337,7 @@ if budget_pflops > 0 or max_updates > 0 or keep_at:
     print(f"run length: {max_iters:,} updates = {max_iters * batch_size / 1e6:.3f}M images ({max_iters / iters_per_epoch:.2f} epochs of {n_train:,}), "
           f"{max_iters * batch_size * 3 * fwd_gflops / 1e6:,.1f} trunk training PFLOPs" + (f"; milestones at updates {sorted(keep_at)}" if keep_at else ''))
 SCALE = lmeta['scale']
-vae_model = load_vae(vae, device) if decode == 'vae' else None
+vae_model = load_vae(vae, device) if ddp.primary and decode == 'vae' else None
 img_size_px = lmeta.get('img_size', pix.img_size)
 def decode_latents(z, labels):
     if getattr(vae_model, 'dito_classes', 0):
@@ -357,15 +373,16 @@ if vae_model is not None and hasattr(vae_model, 'compile_for_inference') and com
     vae_model.compile_for_inference() # (after the FLOP counts above)
 sample_nfe = sampling_nfe(num_sampling_steps, 'heun', fid_cfg, (fid_interval_min, fid_interval_max))
 config['resolved'] = dict(model_name=f'latent-{depth}x{hidden_size}/{patch_size}', img_size=img_size_px, num_classes=num_classes,
-                          effective_batch_size=batch_size, iters_per_epoch=iters_per_epoch, max_iters=max_iters, keep_at=sorted(keep_at), train_images=n_train,
+                          world_size=ddp.world, local_microbatch=ddp.local, effective_batch_size=batch_size, iters_per_epoch=iters_per_epoch, max_iters=max_iters, keep_at=sorted(keep_at), train_images=n_train,
                           lr=lr, params=trunk_params, fwd_gflops=fwd_gflops, **vae_cost,
                           pipeline_params=trunk_params + vae_cost['vae_encoder_params'] + vae_cost['vae_decoder_params'],
                           train_pflops_offset=vae_train['vae_train_pflops'] + n_encoded * vae_cost['vae_encode_gflops'] / 1e6, **vae_train, # tokenizer training + the one-off dataset encoding
                           cached_encoding_pflops=n_encoded * vae_cost['vae_encode_gflops'] / 1e6,
                           sample_nfe=sample_nfe, sample_gflops=sample_nfe * fwd_gflops + vae_cost['vae_decode_gflops'],
                           latent_shape=[C, H, W], vae=lmeta['vae'], latent_dir=latent_dir)
-with open(os.path.join(out_dir, 'config.json'), 'w') as f:
-    json.dump(config, f, indent=2)
+if ddp.primary:
+    with open(os.path.join(out_dir, 'config.json'), 'w') as f:
+        json.dump(config, f, indent=2)
 print(f"cost: trunk {trunk_params / 1e6:.2f}M params, {fwd_gflops:.2f} forward GFLOPs per image; VAE encoder "
       f"{vae_cost['vae_encoder_params'] / 1e6:.1f}M / {vae_cost['vae_encode_gflops']:.1f} GFLOPs, decoder {vae_cost['vae_decoder_params'] / 1e6:.1f}M / "
       f"{vae_cost['vae_decode_gflops']:.1f} GFLOPs; sampling {sample_nfe} calls + VAE decoder = {config['resolved']['sample_gflops']:.0f} GFLOPs per image")
@@ -553,17 +570,18 @@ sampler_model = LatentSampler()
 
 ref_path = os.path.join(data_dir, 'fid_stats_jit.npz')
 ref_stats = load_ref_stats(ref_path if os.path.exists(ref_path) else os.path.join(data_dir, 'fid_stats.npz'))
-metrics = InceptionMetrics(device)
-if fd_dino:
+metrics = InceptionMetrics(device) if ddp.primary else None
+if ddp.primary and fd_dino:
     from dino_fd import DinoFD
     dino = DinoFD(device)
     dino_ref = dino.reference(pix, n_per_class=10, cache=os.path.join(data_dir, 'fd_dino_ref_10pc.npz')) # the same reference as train_jit.py
 spaced = lambda n, k: np.linspace(0, n - 1, min(k, n)).round().astype(np.int64) # as train_jit.py: the same images
 pb = [int(b) for b in probe_blocks.split(',') if b and int(b) <= depth]
 pts = [float(t) for t in probe_ts.split(',')]
-probe_train = train_data.get(spaced(len(train_data), probe_train_images), flip=False)
-probe_val = val_data.get(spaced(len(val_data), probe_val_images), flip=False)
-loss_val = val_data.get(spaced(len(val_data), eval_loss_images), flip=False)
+if ddp.primary:
+    probe_train = train_data.get(spaced(len(train_data), probe_train_images), flip=False)
+    probe_val = val_data.get(spaced(len(val_data), probe_val_images), flip=False)
+    loss_val = val_data.get(spaced(len(val_data), eval_loss_images), flip=False)
 
 @torch.no_grad()
 def probe_features(z_np, desc):
@@ -720,6 +738,9 @@ def save_checkpoint():
         torch.save({'ema1': dict(zip(names, [e.cpu() for e in ema1])), 'iter_num': iter_num, 'config': config},
                    os.path.join(out_dir, f'ckpt_{iter_num}.pt'))
 
+if (eval_cfgs or cfg_search) and not ddp.primary:
+    ddp.close()
+    sys.exit(0)
 if eval_cfgs or cfg_search: # evaluation only: a guided sweep / search of the resumed checkpoint, as eval_jit.py does for pixel runs
     assert init_from == 'resume', 'eval_cfgs evaluates a checkpoint: pass --init_from=resume'
     res = {'iter': iter_num, 'epoch': iter_num / iters_per_epoch, 'interval': [fid_interval_min, fid_interval_max], 'fid': {}, 'is': {},
@@ -758,14 +779,31 @@ if eval_cfgs or cfg_search: # evaluation only: a guided sweep / search of the re
     with open(path, 'w') as f:
         json.dump(res, f, indent=1)
     print(f'wrote {path}')
+    ddp.close()
     sys.exit(0)
 
 # training
+def training_loss(x, y, t, e):
+    with ctx:
+        v_hat = net_v(t * x + (1 - t) * e, t.flatten(), y)
+        if loss_weighter is not None: # learned per-level weight on the per-sample v-loss (train_jit.py's residual is the same v - v_hat)
+            loss = loss_weighter(x - e - v_hat.float(), t.flatten())
+        else:
+            loss = (x - e - v_hat.float()).pow(2).mean() # ||v - v_hat||^2, v = x - s e
+        loss_disp = (sum(dispersive_loss(ddp.global_features(c.out, disp_pool), disp_temp, disp_kind, pool=disp_pool, group=disp_group) for c in disp_captures)
+                     / len(disp_captures)) if disp_captures else None
+        total = loss + disp_weight * loss_disp if disp_captures else loss
+    return total, loss, loss_disp
+
+
+if loss_weighter is not None:
+    loss_weighter.distributed_training = ddp.active
+train_step = ddp.wrap(training_loss, net, loss_weighter, dynamic=bool(kv_prefix_len))
 sampler = EpochSampler(len(train_data), batch_size, seed=seed, indices=train_rows)
-sampler.epoch = iter_num // iters_per_epoch
-if iter_num > 0: # resumed / branched: fresh data order and noise, not a replay of the run's first epochs (before 2026-12-21)
-    sampler.seek(iter_num // iters_per_epoch, (iter_num % iters_per_epoch) * batch_size)
-    torch.manual_seed(seed + 7919 * iter_num)
+if iter_num > 0:
+    sampler.seek(iter_num // iters_per_epoch, (iter_num % iters_per_epoch)*batch_size)
+if iter_num > 0 or ddp.active:
+    torch.manual_seed(seed + 7919*iter_num + 104729*ddp.rank)
 rng = np.random.default_rng(seed + iter_num)
 pool = ThreadPoolExecutor(1) # reads the next batch while the GPU trains on this one
 fetch = lambda: train_data.get(sampler.next(), flip=True, rng=rng)
@@ -782,9 +820,9 @@ eval_iters, save_iters = eval_every_epochs * iters_per_epoch, save_every_epochs 
 from jit_common import fid_history, converged
 # the convergence rule's curve: the in-loop guided FID (what the study decides on) when it is measured, else the unguided FID
 fid_hist = ([(int(round(e * FULL_TRAIN / batch_size)), v) for e, v in predict_fid.history(out_dir, 'val/guided_fid')] if guided_eval else
-            fid_history(out_dir)) if converge_tol > 0 else []
+            fid_history(out_dir)) if ddp.primary and converge_tol > 0 else []
 fid_hist = [h for h in fid_hist if h[0] <= iter_num] # the evals so far (resume)
-if iter_num > 0 and os.path.isdir(os.path.join(out_dir, 'diagnostics')): # the prediction histories and the last guided scale
+if ddp.primary and iter_num > 0 and os.path.isdir(os.path.join(out_dir, 'diagnostics')): # the prediction histories and the last guided scale
     _cut = iter_num * batch_size / FULL_TRAIN + 1e-9
     hist_fid[:] = [h for h in predict_fid.history(out_dir, 'val/fid') if h[0] <= _cut]
     hist_gfid[:] = [h for h in predict_fid.history(out_dir, 'val/guided_fid') if h[0] <= _cut]
@@ -795,8 +833,10 @@ params = list(net.parameters())
 t_last = time.time()
 timing_step = iter_num
 while True:
-    if iter_num > 0 and (iter_num % eval_iters == 0 or iter_num == max_iters or iter_num in keep_at):
+    due_eval = iter_num > 0 and (iter_num % eval_iters == 0 or iter_num == max_iters or iter_num in keep_at)
+    if due_eval and ddp.primary:
         _fid = evaluate(iter_num)
+        net.train()  # the sampling wrapper can finish in eval mode when probes are off
         best_fid = min(best_fid, _fid)
         if settle_tol > 0:
             settle_preds.append(last_log.get('pred/guided_at_target'))
@@ -826,11 +866,17 @@ while True:
                     json.dump({'iter': iter_num, 'epoch': iter_num / iters_per_epoch, 'detail': _detail, 'tol': converge_tol,
                                'window': converge_window, 'patience': converge_patience}, _f, indent=1)
         t_last = time.time()
+    if due_eval and ddp.active:
+        max_iters = ddp.sync_limit(max_iters)
+        t_last = time.time()
     if phema is not None and iter_num > 0 and (iter_num % max(1, phema_every_epochs * iters_per_epoch) == 0 or iter_num == max_iters or iter_num in keep_at or iter_num % eval_iters == 0):
-        save_phema_snapshots()
+        if ddp.primary:
+            save_phema_snapshots()
     if iter_num > 0 and (iter_num % save_iters == 0 or iter_num == max_iters or iter_num in keep_at or iter_num % eval_iters == 0):
-        save_checkpoint()
-        if paired_latent:
+        if ddp.primary:
+            save_checkpoint()
+        ddp.barrier()
+        if paired_latent or ddp.active:
             t_last = time.time()
     if iter_num >= max_iters:
         break
@@ -842,21 +888,25 @@ while True:
     y_all = torch.from_numpy(y_np).to(device, non_blocking=True)
     if paired_latent:
         paired_rng.manual_seed(seed + 7919*(iter_num+1))
-    for x, y in zip(x_all.chunk(gradient_accumulation_steps), y_all.chunk(gradient_accumulation_steps)): # micro-batches (1 = the whole batch)
-        draws = paired_rng if paired_latent else None
-        y = torch.where(torch.rand(len(y), device=device, generator=draws) < label_drop_prob, torch.full_like(y, num_classes), y)
-        t = (torch.rand(len(x), device=device, generator=draws) if paired_latent else sample_t(len(x))).view(-1, 1, 1, 1)
-        e = (torch.empty_like(x).normal_(generator=draws) if paired_latent else torch.randn_like(x)) * noise_scale
-        with ctx:
-            v_hat = net_v(t * x + (1 - t) * e, t.flatten(), y)
-            if loss_weighter is not None: # learned per-level weight on the per-sample v-loss (train_jit.py's residual is the same v - v_hat)
-                loss = loss_weighter(x - e - v_hat.float(), t.flatten())
-            else:
-                loss = (x - e - v_hat.float()).pow(2).mean() # ||v - v_hat||^2, v = x - s e
-            loss_disp = (sum(dispersive_loss(c.out, disp_temp, disp_kind, pool=disp_pool, group=disp_group) for c in disp_captures)
-                         / len(disp_captures)) if disp_captures else None
-            total = loss + disp_weight * loss_disp if disp_captures else loss
-        (total / gradient_accumulation_steps).backward()
+    logged_loss = 0.0
+    chunks = zip(x_all.chunk(gradient_accumulation_steps), y_all.chunk(gradient_accumulation_steps))
+    for micro, (x, y) in enumerate(chunks):
+        if paired_latent:
+            # Match the single-rank generator's consumption exactly, including accumulation.
+            n = ddp.microbatch
+            drop = torch.rand(n, device=device, generator=paired_rng)[ddp.rows]
+            t = torch.rand(n, device=device, generator=paired_rng)[ddp.rows]
+            e = torch.randn((n,*x.shape[1:]), device=device, generator=paired_rng)[ddp.rows]
+        else:
+            drop = torch.rand(len(y), device=device)
+            t = sample_t(len(x))
+            e = torch.randn_like(x)
+        y = torch.where(drop < label_drop_prob, torch.full_like(y, num_classes), y)
+        t = t.view(-1,1,1,1)
+        with ddp.accumulate(train_step, micro, gradient_accumulation_steps):
+            total, loss, loss_disp = train_step(x, y, t, e * noise_scale)
+            (total / gradient_accumulation_steps).backward()
+        logged_loss += loss.detach() / gradient_accumulation_steps
     gnorm = torch.nn.utils.clip_grad_norm_(params, grad_clip if grad_clip > 0 else float('inf'))
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
@@ -867,22 +917,25 @@ while True:
     if phema is not None:
         phema.update(params, iter_num + 1) # t = optimizer steps taken, counting this one
     iter_num += 1
-    if iter_num % log_interval == 0 or (paired_latent and (iter_num % save_iters == 0 or
+    if iter_num % log_interval == 0 or ((paired_latent or ddp.active) and (iter_num % save_iters == 0 or
             iter_num % eval_iters == 0 or iter_num == max_iters or iter_num in keep_at)):
-        if paired_latent and device_type == 'cuda':
+        if (paired_latent or ddp.active) and device_type == 'cuda':
             torch.cuda.synchronize()
         now = time.time()
         dt = (now - t_last) / (iter_num - timing_step)
         timing_step = iter_num
         train_seconds += now - t_last
         t_last = now
-        lossf = loss.item()
+        lossf = ddp.mean(logged_loss).item()
         if not math.isfinite(lossf):
             raise RuntimeError(f'loss is {lossf} at iter {iter_num}')
+        if not ddp.primary:
+            continue
         print(f"iter {iter_num} (epoch {iter_num / iters_per_epoch:.2f}): loss {lossf:.4f}" + (f", disp {loss_disp.item():.4f}" if disp_captures else "")
               + f", grad norm {gnorm.item():.4f}, time {dt * 1000:.0f}ms, {batch_size / dt:.0f} img/s")
         with open(os.path.join(out_dir, 'train_log.jsonl'), 'a') as f:
             f.write(json.dumps({'iter': iter_num, 'epoch': iter_num / iters_per_epoch, 'loss': lossf, 'imgs_per_sec': batch_size / dt,
                                 'train_hours': train_seconds / 3600, **({'disp_loss': loss_disp.item()} if disp_captures else {})}) + '\n')
 pool.shutdown()
+ddp.close()
 print(f"done. best FID-{fid_num_images / 1000:g}k {best_fid:.2f}")

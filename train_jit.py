@@ -1,5 +1,7 @@
 """
-JiT (Li & He 2025) pixel-space flow matching on ImageNet, single GPU, with optional REPA alignment.
+Use torchrun --standalone --nproc-per-node=2 train_jit.py for DDP. batch_size is the global microbatch. See DDP.md.
+
+JiT (Li & He 2025) pixel-space flow matching on ImageNet with optional REPA alignment.
 
 Model and denoiser are JiT's own code (model_jit.py, denoiser.py); this script replaces their
 DDP training loop. Defaults follow JiT-B/16: AdamW (0.9, 0.95), no weight decay, base lr 5e-5
@@ -374,6 +376,8 @@ diag_opt_stats = True # 4: grad norms and update/weight ratios per block, every 
 # system
 seed = 0
 replay_inputs = False # deterministic epoch permutations and microstep-keyed JiT training draws
+from train_distributed import Distributed, PixelShard, bind_cuda
+bind_cuda()
 device = 'cuda'
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float32'
 compile = True # torch.compile the whole network; False disables dynamo entirely
@@ -405,6 +409,16 @@ _defaults = {k: globals()[k] for k in config_keys} # to name the run by what cha
 _defaults['loss_weight_normalize'] = True # its default changed to False (2026-11-03); naming keeps the old one, so existing run names stay valid
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'configurator.py')).read()) # overrides from command line or config file
 config = {k: globals()[k] for k in config_keys} # will be useful for logging
+if gradient_accumulation_steps < 1:
+    raise ValueError('gradient_accumulation_steps must be positive')
+ddp = Distributed(device, batch_size)
+device = ddp.device
+if ddp.active:
+    if token_sizes or disp_balance:
+        raise ValueError('DDP requires fixed token sizes and disp_balance=0')
+    if not ddp.primary:
+        print = lambda *args, **kwargs: None
+    print(f'DDP: {ddp.world} ranks, {ddp.local} images per rank per microstep')
 # -----------------------------------------------------------------------------
 
 # derived paths and architecture
@@ -571,7 +585,7 @@ if not compile:
     torch._dynamo.config.disable = True
 torch._dynamo.config.cache_size_limit = 128
 os.makedirs(out_dir, exist_ok=True)
-if init_from == 'scratch':
+if ddp.primary and init_from == 'scratch':
     # a fresh run in a directory that already holds one: move the old run's outputs aside instead of mixing them (its
     # diag_*.json would otherwise feed this run's trend plots, and train_log.jsonl would be appended to)
     old = [n for n in sorted(os.listdir(out_dir)) if n in ('train_log.jsonl', 'config.json', 'ckpt.pt', 'diagnostics', 'samples', 'trends', 'eval')
@@ -582,6 +596,7 @@ if init_from == 'scratch':
         for n in old:
             os.replace(os.path.join(out_dir, n), os.path.join(prev, n))
         print(f"{out_dir} already had a run (init_from='scratch'): moved {', '.join(old)} to {prev}")
+ddp.barrier()
 samples_dir = os.path.join(out_dir, 'samples') # every generated sample grid
 os.makedirs(samples_dir, exist_ok=True)
 torch.manual_seed(1337 + seed)
@@ -615,7 +630,7 @@ if train_frac < 1:
     train_rows = _sub if train_rows is None else np.intersect1d(train_rows, _sub)
     print(f"training subset: {train_frac:g} of the data, {len(train_rows):,} images (nested, class-stratified: {data_dir}/subsets/)")
 from data_jit import TrainingStreams
-input_streams = TrainingStreams(seed, device) if replay_inputs else None
+input_streams = TrainingStreams(seed, device, ddp if ddp.active else None) if replay_inputs else None
 sampler = EpochSampler(len(data), batch_size, seed=seed, indices=train_rows,
                        replay_accumulation=gradient_accumulation_steps if replay_inputs else None)
 effective_batch_size = batch_size * gradient_accumulation_steps
@@ -635,7 +650,7 @@ print(f"{data_dir}: {len(data):,} images, {num_classes} classes, {img_size}px | 
 EX_AUX = None # the current batch's exemplar slots (kv_prefix_exemplar_policy='exclude'), set by get_batch with each batch
 def get_batch(microstep):
     global EX_AUX
-    flip_gen = input_streams.at('flip', microstep) if replay_inputs else None
+    flip_gen = input_streams.flip(microstep) if replay_inputs else None
     if prefetcher is not None:
         out = prefetcher.next(flip_generator=flip_gen)
         EX_AUX = prefetcher.last_aux
@@ -692,7 +707,8 @@ denoiser.time_schedule = time_schedule
 denoiser.input_perturb = input_perturb # training inputs only (masking.perturbed)
 denoiser.loss_space = loss_space # masking.flow_loss: v-loss in the data space or in [-1, 1] units
 assert loss_space == 'model' or not token_sizes, 'loss_space=pm1: single token size only'
-summary(denoiser)
+if ddp.primary:
+    summary(denoiser)
 print(describe_arch(model, arch))
 if is_quadtree:
     denoiser.net.route_every = quad_route_every
@@ -734,11 +750,12 @@ if budget_pflops > 0 or max_updates > 0 or keep_at:
     print(f"run length: {max_iters:,} updates = {max_iters * effective_batch_size / 1e6:.3f}M images ({max_iters / iters_per_epoch:.2f} epochs of "
           f"{sampler.n:,})" + (f", {max_iters * effective_batch_size * 3 * cost['fwd_gflops'] / 1e6:,.1f} training PFLOPs" if cost.get('fwd_gflops') else '')
           + (f"; milestones at updates {sorted(keep_at)}" if keep_at else ''))
-with open(os.path.join(out_dir, 'config.json'), 'w') as f:
-    json.dump({**config, 'resolved': {'data_dir': data_dir, 'out_dir': out_dir, 'model_name': model_name, 'arch': arch, 'noise_scale': noise_scale,
-                                       'effective_batch_size': effective_batch_size, 'lr': lr, 'max_iters': max_iters, 'keep_at': sorted(keep_at),
-                                       'iters_per_epoch': iters_per_epoch, 'train_images': sampler.n, 'img_size': img_size,
-                                       'num_classes': num_classes, **cost}}, f, indent=2)
+if ddp.primary:
+    with open(os.path.join(out_dir, 'config.json'), 'w') as f:
+        json.dump({**config, 'resolved': {'data_dir': data_dir, 'out_dir': out_dir, 'model_name': model_name, 'arch': arch, 'noise_scale': noise_scale,
+                                           'world_size': ddp.world, 'local_microbatch': ddp.local, 'effective_batch_size': effective_batch_size, 'lr': lr, 'max_iters': max_iters, 'keep_at': sorted(keep_at),
+                                           'iters_per_epoch': iters_per_epoch, 'train_images': sampler.n, 'img_size': img_size,
+                                           'num_classes': num_classes, **cost}}, f, indent=2)
 grid = img_size // denoiser.net.patch_size
 
 encoder, projector, capture = None, None, None
@@ -779,11 +796,12 @@ if repa_encoder:
         projector = MaskedTransformerAdapter(img_size, denoiser.net.patch_size, encoder.embed_dim, denoiser.net.hidden_size,
                                              denoiser.net.num_heads, num_classes, depth=repa_adapter_depth, mask_ratio=repa_mask_ratio).to(device)
     capture = BlockCapture(denoiser.net, repa_depth)
-    with open(os.path.join(out_dir, 'config.json')) as f:
-        run_config = json.load(f)
-    run_config['resolved']['repa_coeff'] = repa_coeff # the published weight when repa_coeff = -1
-    with open(os.path.join(out_dir, 'config.json'), 'w') as f:
-        json.dump(run_config, f, indent=2)
+    if ddp.primary:
+        with open(os.path.join(out_dir, 'config.json')) as f:
+            run_config = json.load(f)
+        run_config['resolved']['repa_coeff'] = repa_coeff # the published weight when repa_coeff = -1
+        with open(os.path.join(out_dir, 'config.json'), 'w') as f:
+            json.dump(run_config, f, indent=2)
     print(f"alignment ({'REPA, MLP projector' if repa_adapter == 'mlp' else f'PixelREPA, {repa_adapter_depth}-block adapter, {repa_mask_ratio:.0%} masking'}): "
           f"block {repa_depth} -> {repa_encoder} ({encoder.embed_dim}-d, {grid}x{grid} grid), coeff {repa_coeff}")
 
@@ -971,8 +989,9 @@ else:
     phema_state = None
 if jit_width_transfer:
     group_report = jit_width.audit(denoiser.net, muon, adamw, lr, weight_decay)
-    with open(os.path.join(out_dir, 'width_groups.json'), 'w') as report:
-        json.dump(group_report, report, indent=2)
+    if ddp.primary:
+        with open(os.path.join(out_dir, 'width_groups.json'), 'w') as report:
+            json.dump(group_report, report, indent=2)
 phema = None # post-hoc EMA: power-function EMAs of every denoiser parameter (phema.py), snapshotted for posthoc_ema.py
 if phema_stds:
     phema = PowerEMA(denoiser.parameters(), [float(v) for v in phema_stds.split(',') if v])
@@ -1016,8 +1035,8 @@ ref_stats_path = os.path.join(data_dir, 'fid_stats_jit.npz')
 if not os.path.exists(ref_stats_path):
     ref_stats_path = os.path.join(data_dir, 'fid_stats.npz')
 ref_stats = load_ref_stats(ref_stats_path)
-metrics = InceptionMetrics(device)
-if fd_dino:
+metrics = InceptionMetrics(device) if ddp.primary else None
+if ddp.primary and fd_dino:
     from dino_fd import DinoFD
     dino = DinoFD(device)
     dino_ref = dino.reference(data, n_per_class=10, cache=os.path.join(data_dir, 'fd_dino_ref_10pc.npz'))
@@ -1060,7 +1079,7 @@ def spaced(n, k):
     # k evenly spaced indices; the memmaps are sorted by class, so this is roughly class-stratified
     return np.linspace(0, n - 1, min(k, n)).round().astype(np.int64)
 
-if diag:
+if ddp.primary and diag:
     _t_diag = time.time()
     print(f"diagnostics setup: fixed images ({2 * diag_images} + {diag_probe_train_images} + {diag_probe_val_images} probe), real-image Inception features ...", flush=True)
     val_dir = os.path.join(data_dir, 'val') # presence checked by check_prepared
@@ -1638,7 +1657,7 @@ def save_checkpoint():
     print(f"saved checkpoint to {out_dir} at iter {iter_num} (epoch {iter_num / iters_per_epoch:.2f}) in {time.time() - t_save:.1f}s")
 
 # logging
-if wandb_log:
+if ddp.primary and wandb_log:
     import wandb
     if wandb_run_id is None:
         wandb_run_id = uuid.uuid4().hex[:8] # stored in the checkpoint so a resumed run continues the same wandb run
@@ -1648,9 +1667,9 @@ eval_iters = eval_every_epochs * iters_per_epoch
 from jit_common import fid_history, converged
 # the convergence rule's curve: the in-loop guided FID (what the study decides on) when it is measured, else the unguided FID
 fid_hist = ([(int(round(e * FULL_TRAIN / effective_batch_size)), v) for e, v in predict_fid.history(out_dir, 'val/guided_fid')] if guided_eval else
-            fid_history(out_dir)) if converge_tol > 0 else []
+            fid_history(out_dir)) if ddp.primary and converge_tol > 0 else []
 fid_hist = [h for h in fid_hist if h[0] <= iter_num] # the evals so far (resume)
-if iter_num > 0 and os.path.isdir(os.path.join(out_dir, 'diagnostics')): # the prediction histories and the last guided scale
+if ddp.primary and iter_num > 0 and os.path.isdir(os.path.join(out_dir, 'diagnostics')): # the prediction histories and the last guided scale
     _cut = iter_num * effective_batch_size / FULL_TRAIN + 1e-9
     hist_fid[:] = [h for h in predict_fid.history(out_dir, 'val/fid') if h[0] <= _cut]
     hist_gfid[:] = [h for h in predict_fid.history(out_dir, 'val/guided_fid') if h[0] <= _cut]
@@ -1661,6 +1680,53 @@ save_iters = max(1, save_every_epochs * iters_per_epoch)
 keep_iters = keep_ckpt_every_epochs * iters_per_epoch
 
 # training loop
+def training_loss(X, Y, global_microstep):
+    loss_repa = loss_disp = None
+    with ctx:
+        loss_parts = {}
+        if masker is None and not (encoder is not None and repa_adapter == 'mta') and not skip_stop_grad and loss_weighter is None and not token_sizes and ex_slot is None:
+            draws = input_streams.diffusion(global_microstep) if replay_inputs else None
+            loss_fm = denoiser(X, Y, streams=draws, shard=ddp if ddp.active else None) if replay_inputs else denoiser(X, Y)
+            loss_parts['skip'] = loss_fm
+        else:
+            if replay_inputs:
+                raise ValueError('replay_inputs requires the standard JiT loss')
+            # same loss, but exposing this forward's t / dropped labels (the PixelREPA adapter is conditioned on them)
+            # and, with skip_stop_grad, adding the trunk-only prediction's loss
+            token_mask = masker.sample(len(X), mask_ratio, mask_prob, device) if masker is not None else None
+            # two token sizes: each path backpropagates right after its forward (peak memory = the larger path)
+            path_backward = (lambda l: (l / gradient_accumulation_steps).backward()) if token_sizes else None
+            # two token sizes + Dispersive Loss: each forward's term, from that forward's captured blocks
+            path_disp = (lambda: sum(dispersive_loss(ddp.global_features(c.out, disp_pool), disp_temp, disp_kind, pool=disp_pool, group=disp_group) for c in disp_captures) / len(disp_captures)) \
+                if token_sizes and disp_captures else None
+            loss_fm, t_used, y_used = flow_loss(denoiser, X, Y, masker, token_mask, mask_weighting, return_aux=True, parts=loss_parts,
+                                                weighter=loss_weighter, backward=path_backward,
+                                                net_kwargs={'exemplar_exclude': EX_AUX} if ex_slot is not None else None,
+                                                path_aux=(lambda: disp_weight * path_disp()) if path_disp else None)
+        loss = loss_fm
+        if encoder is not None:
+            target = encoder(X, grid)
+            if repa_adapter == 'mlp':
+                loss_repa = repa_loss(capture.out, target, projector)
+            else:
+                loss_repa = mta_loss(capture.out, target, projector, t_used, y_used)
+            loss = loss + repa_coeff * loss_repa
+        if disp_captures and token_sizes: # added (and backpropagated) per path inside flow_loss
+            loss_disp = loss_parts['aux'] / disp_weight
+        elif disp_captures:
+            loss_disp = sum(dispersive_loss(ddp.global_features(c.out, disp_pool), disp_temp, disp_kind, pool=disp_pool, group=disp_group) for c in disp_captures) / len(disp_captures)
+            loss = loss + disp_weight * loss_disp
+        loss = loss / gradient_accumulation_steps # scale the loss to account for gradient accumulation
+    return loss, loss_parts, loss_repa, loss_disp
+
+
+if loss_weighter is not None:
+    loss_weighter.distributed_training = ddp.active
+train_step = ddp.wrap(training_loss, denoiser, projector, masker, loss_weighter,
+                      dynamic=bool(kv_prefix_len or skip_stop_grad or masker is not None or projector is not None))
+if ddp.active:
+    torch.manual_seed(1337 + seed + 7919*iter_num + 104729*ddp.rank)
+    sampler = PixelShard(sampler, ddp)
 if data_workers > 0:
     prefetcher = Prefetcher(data, sampler, device, flip=True, workers=data_workers, depth=data_prefetch, aux=ex_slot)
 X, Y = get_batch(iter_num * gradient_accumulation_steps) # first unconsumed batch
@@ -1676,7 +1742,8 @@ while True:
         param_group['lr'] = param_group['peak_lr'] * lr_now / lr
 
     # FID eval of EMA weights
-    if (eval_only or (iter_num > 0 and local_iter_num > 0 and (iter_num % eval_iters == 0 or iter_num == max_iters or iter_num in keep_at))):
+    due_eval = (eval_only or (iter_num > 0 and local_iter_num > 0 and (iter_num % eval_iters == 0 or iter_num == max_iters or iter_num in keep_at)))
+    if due_eval and ddp.primary:
         fid, eval_log, eval_images = evaluate(iter_num)
         save_samples(iter_num)
         eval_timer.lap('sample grids')
@@ -1758,13 +1825,19 @@ while True:
             }, step=iter_num)
         t0 = time.time() # don't count eval time in the next iteration's timing
 
+    if due_eval and ddp.active:
+        max_iters = ddp.sync_limit(max_iters)
+        t0 = time.time()
     if eval_only:
         break
 
     if phema is not None and iter_num > 0 and local_iter_num > 0 and (iter_num % phema_iters == 0 or iter_num == max_iters or iter_num in keep_at or iter_num % eval_iters == 0):
-        save_phema_snapshots()
+        if ddp.primary:
+            save_phema_snapshots()
     if iter_num > 0 and local_iter_num > 0 and (iter_num % save_iters == 0 or iter_num == max_iters or (keep_iters and iter_num % keep_iters == 0) or iter_num in keep_at or iter_num % eval_iters == 0):
-        save_checkpoint()
+        if ddp.primary:
+            save_checkpoint()
+        ddp.barrier()
         t0 = time.time() # don't count the save in the next iteration's timing
 
     # termination conditions
@@ -1774,7 +1847,7 @@ while True:
     # forward backward update, with optional gradient accumulation to simulate larger batch size
     data_seconds = 0.0
     timing = phase_timing > 0 and 5 <= local_iter_num < 5 + phase_timing
-    if profile_steps > 0 and local_iter_num == 5:
+    if ddp.primary and profile_steps > 0 and local_iter_num == 5:
         from torch.profiler import profile as _profile, ProfilerActivity
         profiler = _profile(activities=[ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if device_type == 'cuda' else []), record_shapes=False)
         profiler.__enter__()
@@ -1789,53 +1862,23 @@ while True:
         if device_type == 'cuda':
             torch.cuda.synchronize()
         phase_clock[0] = time.perf_counter()
+    logged_loss = 0.0
     for micro_step in range(gradient_accumulation_steps):
         global_microstep = iter_num * gradient_accumulation_steps + micro_step
-        with ctx:
-            loss_parts = {}
-            if masker is None and not (encoder is not None and repa_adapter == 'mta') and not skip_stop_grad and loss_weighter is None and not token_sizes and ex_slot is None:
-                draws = input_streams.diffusion(global_microstep) if replay_inputs else None
-                loss_fm = denoiser(X, Y, streams=draws) if replay_inputs else denoiser(X, Y)
-                loss_parts['skip'] = loss_fm
-            else:
-                if replay_inputs:
-                    raise ValueError('replay_inputs requires the standard JiT loss')
-                # same loss, but exposing this forward's t / dropped labels (the PixelREPA adapter is conditioned on them)
-                # and, with skip_stop_grad, adding the trunk-only prediction's loss
-                token_mask = masker.sample(len(X), mask_ratio, mask_prob, device) if masker is not None else None
-                # two token sizes: each path backpropagates right after its forward (peak memory = the larger path)
-                path_backward = (lambda l: (l / gradient_accumulation_steps).backward()) if token_sizes else None
-                # two token sizes + Dispersive Loss: each forward's term, from that forward's captured blocks
-                path_disp = (lambda: sum(dispersive_loss(c.out, disp_temp, disp_kind, pool=disp_pool, group=disp_group) for c in disp_captures) / len(disp_captures)) \
-                    if token_sizes and disp_captures else None
-                loss_fm, t_used, y_used = flow_loss(denoiser, X, Y, masker, token_mask, mask_weighting, return_aux=True, parts=loss_parts,
-                                                    weighter=loss_weighter, backward=path_backward,
-                                                    net_kwargs={'exemplar_exclude': EX_AUX} if ex_slot is not None else None,
-                                                    path_aux=(lambda: disp_weight * path_disp()) if path_disp else None)
-            loss = loss_fm
-            if encoder is not None:
-                target = encoder(X, grid)
-                if repa_adapter == 'mlp':
-                    loss_repa = repa_loss(capture.out, target, projector)
-                else:
-                    loss_repa = mta_loss(capture.out, target, projector, t_used, y_used)
-                loss = loss + repa_coeff * loss_repa
-            if disp_captures and token_sizes: # added (and backpropagated) per path inside flow_loss
-                loss_disp = loss_parts['aux'] / disp_weight
-            elif disp_captures:
-                loss_disp = sum(dispersive_loss(c.out, disp_temp, disp_kind, pool=disp_pool, group=disp_group) for c in disp_captures) / len(disp_captures)
-                loss = loss + disp_weight * loss_disp
-            loss = loss / gradient_accumulation_steps # scale the loss to account for gradient accumulation
-        tick('forward')
-        # immediately fetch the next batch while the GPU works on the forward pass
-        t_data = time.time()
-        X, Y = get_batch(global_microstep + 1)
-        data_seconds += time.time() - t_data # host time reading the next batch (the GPU only overlaps it with the forward)
-        tick('data')
-        if not token_sizes: # (already backpropagated per path)
-            loss.backward()
-        tick('backward')
-    # 4. optimization health: grad norms and update/weight ratios per block (only on logging iterations)
+        with ddp.accumulate(train_step, micro_step, gradient_accumulation_steps):
+            loss, loss_parts, loss_repa, loss_disp = train_step(X, Y, global_microstep)
+            if iter_num % log_interval == 0:
+                logged_loss += loss_parts['skip'].detach() / gradient_accumulation_steps
+            tick('forward')
+            # immediately fetch the next batch while the GPU works on the forward pass
+            t_data = time.time()
+            X, Y = get_batch(global_microstep + 1)
+            data_seconds += time.time() - t_data # host time reading the next batch (the GPU only overlaps it with the forward)
+            tick('data')
+            if not token_sizes: # (already backpropagated per path)
+                loss.backward()
+            tick('backward')
+        # 4. optimization health: grad norms and update/weight ratios per block (only on logging iterations)
     log_opt = diag_opt_stats and iter_num % log_interval == 0
     if log_opt:
         named = [(n, p) for n, p in denoiser.named_parameters() if p.requires_grad]
@@ -1860,7 +1903,7 @@ while True:
     if phema is not None:
         phema.update(denoiser.parameters(), iter_num + 1) # t = optimizer steps taken, counting this one
     tick('ema')
-    if profile_steps > 0 and local_iter_num == 4 + profile_steps:
+    if ddp.primary and profile_steps > 0 and local_iter_num == 4 + profile_steps:
         if device_type == 'cuda':
             torch.cuda.synchronize()
         profiler.__exit__(None, None, None)
@@ -1894,16 +1937,20 @@ while True:
             print(f"compile check: could not inspect ({type(e).__name__}: {e})", flush=True)
 
     # timing and logging
+    if ddp.active and device_type == 'cuda' and iter_num % log_interval == 0:
+        torch.cuda.synchronize()
     t1 = time.time()
     dt = t1 - t0
     t0 = t1
     train_seconds += dt
     win_seconds += dt; win_iters += 1 # (the logged rate: every iteration since the last log line, eval / save time excluded)
     if iter_num % log_interval == 0:
-        # get loss as float. note: this is a CPU-GPU sync point
+        # Log the global optimizer batch, including all accumulation steps.
         # with skip_stop_grad, the logged loss is the with-skip prediction's (comparable to other runs); the trunk's separately
-        lossf = loss_parts['skip'].item()
-        loss_trunkf = loss_parts['trunk'].item() if 'trunk' in loss_parts else None
+        lossf = ddp.mean(logged_loss).item()
+        loss_trunkf = ddp.mean(loss_parts['trunk']).item() if 'trunk' in loss_parts else None
+        if encoder is not None:
+            loss_repa = ddp.mean(loss_repa)
         if not math.isfinite(lossf):
             raise RuntimeError(f"loss is {lossf} at iter {iter_num}, stopping")
         imgs_per_sec = effective_batch_size * win_iters / win_seconds # averaged over the iterations since the last log line
@@ -1936,7 +1983,7 @@ while True:
                       if denoiser.net.max_rotation > 0 else '')) if g_ else ""
         print(f"iter {iter_num} (epoch {iter_num / iters_per_epoch:.2f}): loss {lossf:.4f}{trunk_str}{repa_str}{grad_str}{geo_str}, time {dt*1000:.2f}ms "
               f"(data {data_seconds*1000:.0f}ms), {imgs_per_sec:.0f} img/s" + (f", {imgs_per_sec * tokens_per_img / 1e3:.0f}k tok/s" if tokens_per_img else ""))
-        if wandb_log:
+        if ddp.primary and wandb_log:
             log = {
                 "iter": iter_num,
                 "epoch": iter_num / iters_per_epoch,
@@ -1981,9 +2028,11 @@ while True:
             record['grad_norm'] = grad_norms
             record['update_ratio'] = {k: update_norms[k] / (weight_norms[k] + 1e-12) for k in update_norms}
             record['weight_norm'] = weight_norms # the ratio's denominator: a large ratio can just mean small weights
-        with open(os.path.join(out_dir, 'train_log.jsonl'), 'a') as f:
-            f.write(json.dumps(record) + '\n')
+        if ddp.primary:
+            with open(os.path.join(out_dir, 'train_log.jsonl'), 'a') as f:
+                f.write(json.dumps(record) + '\n')
     iter_num += 1
     local_iter_num += 1
 
+ddp.close()
 print(f"done. best FID-{fid_num_images / 1000:g}k {best_fid:.2f}. final eval with:\n$ python eval_jit.py --ckpt={os.path.join(out_dir, 'ckpt.pt')} --data_dir={data_dir}")

@@ -72,7 +72,8 @@ class MemmapImages:
 
 class TrainingStreams:
     """Independent per-microbatch draws, indexed by consumption, never by prefetch."""
-    def __init__(self, seed, device):
+    def __init__(self, seed, device, shard=None):
+        self.shard = shard
         self.seed = seed
         self.generators = {k: torch.Generator(device=device) for k in ('flip', 'label', 'time', 'noise')}
 
@@ -81,6 +82,12 @@ class TrainingStreams:
         key_bytes = f'jit-v1/{self.seed}/{microstep}/{key}'.encode('ascii')
         value = int.from_bytes(hashlib.blake2b(key_bytes, digest_size=8).digest(), 'little')
         return self.generators[key].manual_seed(value)
+
+    def flip(self, microstep):
+        gen = self.at('flip', microstep)
+        if self.shard is not None:
+            return torch.rand(self.shard.microbatch, device=gen.device, generator=gen)[self.shard.rows]
+        return gen
 
     def diffusion(self, microstep):
         return tuple(self.at(k, microstep) for k in ('label', 'time', 'noise'))
@@ -130,6 +137,13 @@ class EpochSampler:
         idx = self.perm[self.pos:self.pos + self.batch_size]
         self.pos += self.batch_size
         return idx
+
+def flip_draw(n, device, generator):
+    # The replay stream may carry a pre-sliced global draw from the trainer.
+    if isinstance(generator, torch.Tensor):
+        return generator
+    return torch.rand(n, device=device, generator=generator)
+
 
 class Prefetcher:
     """
@@ -216,7 +230,7 @@ class Prefetcher:
         self.free.put(k)
         x = x.permute(0, 3, 1, 2)
         if self.flip:
-            mask = torch.rand(x.shape[0], device=self.device, generator=flip_generator) < 0.5
+            mask = flip_draw(x.shape[0], self.device, flip_generator) < 0.5
             x = torch.where(mask.view(-1, 1, 1, 1), x.flip(-1), x)
         return normalize(x.float().div_(255).mul_(2).sub_(1)), y
 
@@ -289,6 +303,6 @@ def to_model_input(x_uint8, flip, device, flip_generator=None):
     x = torch.from_numpy(x_uint8).pin_memory() if 'cuda' in str(device) else torch.from_numpy(x_uint8)
     x = x.to(device, non_blocking=True).permute(0, 3, 1, 2)
     if flip:
-        mask = torch.rand(x.shape[0], device=device, generator=flip_generator) < 0.5
+        mask = flip_draw(x.shape[0], device, flip_generator) < 0.5
         x = torch.where(mask.view(-1, 1, 1, 1), x.flip(-1), x)
     return normalize(x.float().div_(255).mul_(2).sub_(1))
