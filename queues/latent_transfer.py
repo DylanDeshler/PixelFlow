@@ -9,7 +9,9 @@ at epochs 35/65/100 with the 2K CFG search):
   muon_x1   Muon at the direct transfer, B-ref blr 4e-4
   muon_x05  B-ref blr 2e-4
   muon_x2   B-ref blr 8e-4
-Usage: latent_transfer.py ARM (one arm per process, pinned to its GPU by the caller). Resumable. Writes RUN/result.json.
+Width check (2026-12-30): ARM@W runs that arm at width W (heads W/64), e.g. muon_x1@384 for S, in runs/latent_transfer/
+ARM_wW. Running x1 and x2 at S tests whether the W192 ordering holds across width; the winner doubles as the S frontier cell.
+Usage: latent_transfer.py ARM[@W] (one arm per process, pinned to its GPU by the caller). Resumable. Writes RUN/result.json.
 """
 import json
 import subprocess
@@ -32,10 +34,16 @@ ARMS = {
 }
 
 
-def model_flags(run, arm):
+def split(name):
+    arm, _, w = name.partition('@')
+    return arm, int(w or 192)
+
+
+def model_flags(run, name):
+    arm, w = split(name)
     # the tuned latent W192 run's architecture and diffusion settings (tune_lat_lr0.00113), the v5 length and milestones
     return jobs.flags(
-        data_dir=DATA, vae=VAE, out_dir=run, recipe='sit', depth=12, hidden_size=192, num_heads=3, patch_size=2,
+        data_dir=DATA, vae=VAE, out_dir=run, recipe='sit', depth=12, hidden_size=w, num_heads=w//64, patch_size=2,
         bottleneck_dim=128, kv_prefix_len=32, kv_prefix_class_tokens=True, in_context_len=0, prediction='v',
         t_sampling='uniform', label_drop_prob=.1, batch_size=1024, gradient_accumulation_steps=1,
         aux_lr_mult=1., muon_split_fused=True, weight_decay=0., beta1=.9, beta2=.999, grad_clip=0., warmup_updates=500,
@@ -84,7 +92,8 @@ def score(run, arm, epoch):
 
 
 def main(arm):
-    run = ROOT/arm
+    a, w = split(arm)
+    run = ROOT/(a if w == 192 else f'{a}_w{w}')
     result = run/'result.json'
     if result.exists():
         print(result.read_text(), flush=True)
