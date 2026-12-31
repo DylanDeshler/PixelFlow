@@ -11,7 +11,10 @@ at epochs 35/65/100 with the 2K CFG search):
   muon_x2   B-ref blr 8e-4
 Width check (2026-12-30): ARM@W runs that arm at width W (heads W/64), e.g. muon_x1@384 for S, in runs/latent_transfer/
 ARM_wW. Running x1 and x2 at S tests whether the W192 ordering holds across width; the winner doubles as the S frontier cell.
-Usage: latent_transfer.py ARM[@W] (one arm per process, pinned to its GPU by the caller). Resumable. Writes RUN/result.json.
+Tokenizer probes (2026-12-31): ARM@W%TOK-ITER trains on another DiTo checkpoint, runs/study/runs/tok_TOK_frac1_lr0.0001/ckpt_ITER.pt
+(e.g. muon_x1@192%Bv2-12500 -> runs/latent_transfer/muon_x1_tokBv2_12500), encoding its latent cache first if missing. The
+W192 probes over tokenizer size x updates feed the tokenizer law r(size, updates) of the frontier.
+Usage: latent_transfer.py ARM[@W][%TOK-ITER] (one arm per process, pinned to its GPU by the caller). Resumable. Writes RUN/result.json.
 """
 import json
 import subprocess
@@ -35,15 +38,42 @@ ARMS = {
 
 
 def split(name):
+    name, _, tok = name.partition('%')
     arm, _, w = name.partition('@')
     return arm, int(w or 192)
+
+
+def vae_of(name):
+    tok = name.partition('%')[2]
+    if not tok:
+        return VAE
+    size, it = tok.split('-')
+    return f'dito:runs/study/runs/tok_{size}_frac1_lr0.0001/ckpt_{it}.pt'
+
+
+def run_dir(name):
+    arm, w = split(name)
+    tok = name.partition('%')[2]
+    return ROOT/(arm + ('' if w == 192 else f'_w{w}') + (f'_tok{tok.replace("-", "_")}' if tok else ''))
+
+
+def ensure_latents(name):
+    vae = vae_of(name)
+    if vae == VAE:
+        return
+    sys.path.insert(0, str(jobs.ROOT))
+    from latent_vae import short_of
+    out = Path(DATA)/('latents_' + short_of(vae))
+    if (out/'meta.json').exists():
+        return
+    jobs.run_job([jobs.PY, 'prepare_latents.py', f'--data_dir={DATA}', f'--vae={vae}'], run_dir(name)/'prepare_latents.log')
 
 
 def model_flags(run, name):
     arm, w = split(name)
     # the tuned latent W192 run's architecture and diffusion settings (tune_lat_lr0.00113), the v5 length and milestones
     return jobs.flags(
-        data_dir=DATA, vae=VAE, out_dir=run, recipe='sit', depth=12, hidden_size=w, num_heads=w//64, patch_size=2,
+        data_dir=DATA, vae=vae_of(name), out_dir=run, recipe='sit', depth=12, hidden_size=w, num_heads=w//64, patch_size=2,
         bottleneck_dim=128, kv_prefix_len=32, kv_prefix_class_tokens=True, in_context_len=0, prediction='v',
         t_sampling='uniform', label_drop_prob=.1, batch_size=1024, gradient_accumulation_steps=1,
         aux_lr_mult=1., muon_split_fused=True, weight_decay=0., beta1=.9, beta2=.999, grad_clip=0., warmup_updates=500,
@@ -92,8 +122,9 @@ def score(run, arm, epoch):
 
 
 def main(arm):
-    a, w = split(arm)
-    run = ROOT/(a if w == 192 else f'{a}_w{w}')
+    run = run_dir(arm)
+    run.mkdir(parents=True, exist_ok=True)
+    ensure_latents(arm)
     result = run/'result.json'
     if result.exists():
         print(result.read_text(), flush=True)
