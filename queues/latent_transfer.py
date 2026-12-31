@@ -66,7 +66,8 @@ def ensure_latents(name):
     out = Path(DATA)/('latents_' + short_of(vae))
     if (out/'meta.json').exists():
         return
-    jobs.run_job([jobs.PY, 'prepare_latents.py', f'--data_dir={DATA}', f'--vae={vae}'], run_dir(name)/'prepare_latents.log')
+    # the log sits beside the run folder: jobs.claim refuses a run folder that already holds files
+    jobs.run_job([jobs.PY, 'prepare_latents.py', f'--data_dir={DATA}', f'--vae={vae}'], ROOT/f'{run_dir(name).name}.prepare_latents.log')
 
 
 def model_flags(run, name):
@@ -123,7 +124,7 @@ def score(run, arm, epoch):
 
 def main(arm):
     run = run_dir(arm)
-    run.mkdir(parents=True, exist_ok=True)
+    ROOT.mkdir(parents=True, exist_ok=True)
     ensure_latents(arm)
     result = run/'result.json'
     if result.exists():
